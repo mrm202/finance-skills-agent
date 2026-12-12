@@ -1,0 +1,21 @@
+{
+  "algorithm": "sha256",
+  "files": {
+    "executive-plotly-viz/SKILL.md": "b1f146c27df79418a48bbbd8dd732227cfe690668aef99ee58d90ebaf523da8e",
+    "executive-plotly-viz/assets/plotly_theme.json": "8d0e1338c00b729b72cb36ff92536f0f83d08ae5173d6712951e275e20218cc1",
+    "executive-plotly-viz/references/chart_grammar.md": "727d74aac90e9c654191150d8029502a5d95aa3fa205d56f21ab1091c64d110a",
+    "executive-plotly-viz/references/waterfall_schema.json": "6ae95dcfedffea60066eccfc01be9d1263eaac5be7c4d4af773ad2966751cbb4",
+    "financial-reconciliation/SKILL.md": "daf3691ea01672c2519373776ed6496eb6ed017bfa98e50b107541a580fdf333",
+    "financial-reconciliation/references/rule_of_40_disclosures.md": "3052838090f1e845309f92cdf38f159d75808cc0ff5efc79ec631b46ee61227b",
+    "financial-reconciliation/references/sec_reg_g.md": "6c7228b1fe1fa0b992ddaef35f45462d5801e7d99cf9221146813304c0670194",
+    "financial-reconciliation/references/variance_bridge.md": "8c169523d67361cc8c0501d822c7bd006fca86b162373bb18e8cb68b16f2d29b",
+    "saas-gaap-sql-analytics/SKILL.md": "81ab70647fa8845085da62b90f2074d6df6e3302b99dd2032c1658064d5d43d1",
+    "saas-gaap-sql-analytics/references/edge_cases.md": "ab50d158da9f547bf05201d84e69e9329c1c2c9780b7cc52b40a78a0a898e4b0",
+    "saas-gaap-sql-analytics/references/saas_kpi_sql.md": "390c88b7a1f27f27d052ccc12fc41f7a4a28348514f903aabca6f6acababf8a9",
+    "saas-gaap-sql-analytics/references/semantic_views.md": "eeb56b699e6a819253f18a7ec5c68c893f0c92603013f993933e39cf32d016b8",
+    "sec-earnings-visual-research/SKILL.md": "d226722576b26b2dae0e34b94369edf3436a388ffda6118d78a0b8083af2ec8f",
+    "sec-earnings-visual-research/references/image_selection.md": "4d059146dba3af9da0f652523a559bc34c0757eb48811e5a9eaf5acde748f001",
+    "sec-earnings-visual-research/references/source_credibility.md": "656887a8827bab8a1cab3e456386d49e4f77b7f1c32fa39e56cfbf81e9f0622b",
+    "sec-earnings-visual-research/references/xbrl_tag_map.md": "d68ea4a648e239074f83efda40b8c5df69ae9e638958deb062f0df376d1c65ce"
+  }
+}

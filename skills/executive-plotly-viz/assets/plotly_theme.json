@@ -1,0 +1,16 @@
+{
+  "template_name": "damco_executive_finance_v1",
+  "colorway": ["#0F4C81", "#2E8B57", "#D97706", "#DC2626", "#4B5563"],
+  "font": {
+    "family": "Inter, system-ui, sans-serif",
+    "size": 12,
+    "color": "#111827"
+  },
+  "paper_bgcolor": "#FFFFFF",
+  "plot_bgcolor": "#F9FAFB",
+  "waterfall_colors": {
+    "increasing": "#2E8B57",
+    "decreasing": "#DC2626",
+    "totals": "#0F4C81"
+  }
+}

@@ -1,0 +1,424 @@
+"""End-to-end tests for LangGraph subgraphs, Send fan-out, ToolNode hooks, HITL resume, and SSE stream."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.tools import tool
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
+
+from src.api.app import create_app
+from src.config import Settings
+from src.orchestrator.hooks import (
+    compact_langchain_messages_preserving_skills,
+    make_awrap_tool_call,
+)
+
+
+def _make_test_settings(tmp_path: Path, **overrides) -> Settings:
+    root = Path(__file__).resolve().parent.parent
+    overrides.setdefault("llm_api_key", None)
+    overrides.setdefault("gemini_api_key", None)
+    overrides.setdefault("openai_api_key", None)
+    return Settings(
+        _env_file=None,
+        app_env="test",
+        app_secret_key="test-secret-key-at-least-32-bytes-long",
+        skills_dir=root / "skills",
+        skills_lock_path=root / "skills.lock.json",
+        sqlite_db_path=tmp_path / "finance.db",
+        checkpoint_db_path=tmp_path / "checkpoints.db",
+        audit_db_path=tmp_path / "audit.db",
+        dataset_db_path=tmp_path / "datasets.db",
+        image_cache_db_path=tmp_path / "images.db",
+        **overrides,
+    )
+
+
+def test_blended_query_parallel_fanout_plotly_and_proxied_image(tmp_path: Path) -> None:
+    app = create_app(_make_test_settings(tmp_path))
+    with TestClient(app) as client:
+        h = client.get("/health")
+        assert h.status_code == 200
+        assert len(h.json()["verified_skills"]) == 4
+
+        resp = client.post(
+            "/api/v1/analyze",
+            json={
+                "tenant_id": "acme",
+                "user_id": "cfo",
+                "session_id": "s1",
+                "query": (
+                    "Compare our Q3 internal SaaS ARR, NRR, and GRR against Datadog's "
+                    "latest 10-Q/10-K revenue trend, plot an interactive ARR waterfall, "
+                    "and include a verified earnings visual"
+                ),
+                "include_chart": True,
+                "require_hitl": False,
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["interrupted"] is False
+        assert data["kpi_summary"]["ending_arr_bridge"] == 13_720_000.0
+        assert data["kpi_summary"]["base_erosion_alert"] is True
+        assert data["chart_spec"]["data"][0]["type"] == "waterfall"
+        assert data["audit_report"]["provenance_verified"] is True
+        assert "0001561550-26-000018" in data["final_narrative"]
+
+        # Verify proxied image URL serves authentic PNG bytes
+        marker = "(/api/v1/assets/img/"
+        idx = data["final_narrative"].index(marker)
+        proxy_path = data["final_narrative"][idx + 1 :].split(")", 1)[0]
+        img_res = client.get(proxy_path)
+        assert img_res.status_code == 200
+        assert img_res.headers["content-type"] == "image/png"
+        assert img_res.content.startswith(b"\x89PNG")
+
+        # Audit ledger recorded immutable entry
+        audit = client.get("/api/v1/audit/acme/cfo/s1").json()
+        assert len(audit["records"]) == 1
+
+
+def test_hitl_interrupt_and_durable_resume(tmp_path: Path) -> None:
+    app = create_app(_make_test_settings(tmp_path))
+    with TestClient(app) as client:
+        paused = client.post(
+            "/api/v1/analyze",
+            json={
+                "tenant_id": "acme",
+                "user_id": "analyst1",
+                "session_id": "hitl-1",
+                "query": "Export Q3 SaaS ARR and GRR board pack",
+                "include_chart": True,
+                "require_hitl": True,
+            },
+        )
+        assert paused.status_code == 200
+        p_data = paused.json()
+        assert p_data["interrupted"] is True
+        assert p_data["interrupt_payload"][0]["action"] == "export_executive_finance_brief"
+
+        resumed = client.post(
+            "/api/v1/analyze/resume",
+            json={
+                "tenant_id": "acme",
+                "user_id": "analyst1",
+                "session_id": "hitl-1",
+                "approved": True,
+                "reviewer_note": "Approved for Q3 CFO deck",
+            },
+        )
+        assert resumed.status_code == 200
+        r_data = resumed.json()
+        assert r_data["hitl_decision"]["approved"] is True
+        assert r_data["hitl_decision"]["reviewer_note"] == "Approved for Q3 CFO deck"
+
+
+def test_sse_streaming_emits_subgraph_custom_events(tmp_path: Path) -> None:
+    app = create_app(_make_test_settings(tmp_path))
+    with TestClient(app) as client:
+        with client.stream(
+            "POST",
+            "/api/v1/analyze/stream",
+            json={
+                "tenant_id": "acme",
+                "user_id": "cfo",
+                "session_id": "sse-1",
+                "query": (
+                    "Compare Q3 internal ARR waterfall chart and NRR/GRR against "
+                    "Datadog 10-K revenue and verified visual"
+                ),
+                "include_chart": True,
+                "require_hitl": False,
+            },
+        ) as stream_resp:
+            assert stream_resp.status_code == 200
+            raw_body = "".join(stream_resp.iter_text())
+        assert "skill_activated" in raw_body
+        assert "sql_executed" in raw_body
+        assert "image_card" in raw_body
+        assert "chart_spec" in raw_body
+        # Confirm subgraph namespaces emitted via subgraphs=True (branches + synthesizer)
+        assert "sql_branch:" in raw_body
+        assert "web_branch:" in raw_body
+        assert "synthesize:" in raw_body
+
+
+@pytest.mark.asyncio
+async def test_langgraph_toolnode_awrap_blocks_rbac_and_writable_cte() -> None:
+    @tool
+    async def mcp_pg_execute_readonly_sql(sql: str) -> str:
+        """Dummy SQL tool."""
+        return sql
+
+    @tool
+    async def proxy_validate_image(image_url: str) -> str:
+        """Cross-branch tool that should be blocked on sql_analyst."""
+        return image_url
+
+    tn = ToolNode(
+        [mcp_pg_execute_readonly_sql, proxy_validate_image],
+        awrap_tool_call=make_awrap_tool_call(branch_scope="sql_analyst"),
+    )
+    sg = StateGraph(MessagesState)
+    sg.add_node("tools", tn)
+    sg.add_edge(START, "tools")
+    sg.add_edge("tools", END)
+    compiled = sg.compile()
+
+    # 1. Cross-branch tool blocked by static HOST_BRANCH_RBAC inside ToolNode
+    res_rbac = await compiled.ainvoke(
+        {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "proxy_validate_image",
+                            "args": {"image_url": "https://example.com/a.png"},
+                            "id": "call_1",
+                            "type": "tool_call",
+                        }
+                    ],
+                )
+            ]
+        }
+    )
+    err_rbac = json.loads(res_rbac["messages"][-1].content)
+    assert err_rbac["error_type"] == "BranchRBACDenied"
+
+    # 2. Writable CTE blocked pre-execution inside ToolNode awrap_tool_call
+    res_sql = await compiled.ainvoke(
+        {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "mcp_pg_execute_readonly_sql",
+                            "args": {
+                                "sql": "WITH d AS (DELETE FROM raw_customer_quarter_metrics RETURNING *) SELECT * FROM d"
+                            },
+                            "id": "call_2",
+                            "type": "tool_call",
+                        }
+                    ],
+                )
+            ]
+        }
+    )
+    err_sql = json.loads(res_sql["messages"][-1].content)
+    assert err_sql["error_type"] == "SQLSecurityError"
+
+
+def test_langchain_message_compaction_preserves_pinned_skill() -> None:
+    msgs = [
+        SystemMessage(content="Pinned Skill Context", additional_kwargs={"pinned_skill": True}),
+        *[HumanMessage(content=f"msg {i}") for i in range(10)],
+    ]
+    compacted = compact_langchain_messages_preserving_skills(msgs, max_unpinned=3)
+    assert compacted[0].content == "Pinned Skill Context"
+    assert any("Compacted 7 earlier messages" in str(m.content) for m in compacted)
+
+
+def test_vercel_entrypoint_and_security_probe_endpoints(tmp_path: Path) -> None:
+    from api.index import app as vercel_app
+
+    assert vercel_app is not None
+
+    app = create_app(_make_test_settings(tmp_path))
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").status_code == 200
+
+        bad_sql = client.post(
+            "/api/v1/security/test-sql",
+            json={"sql": "WITH d AS (DELETE FROM raw_customer_quarter_metrics RETURNING *) SELECT * FROM d"},
+        ).json()
+        assert bad_sql["allowed"] is False
+
+        bad_ssrf = client.post(
+            "/api/v1/security/test-ssrf",
+            json={"url": "64:ff9b::a9fe:a9fe"},
+        ).json()
+        assert bad_ssrf["allowed"] is False
+
+
+def test_security_headers_bearer_auth_and_mounted_mcp(tmp_path: Path) -> None:
+    app = create_app(_make_test_settings(tmp_path, api_auth_token="prod-token-123"))
+    with TestClient(app) as client:
+        h = client.get("/api/v1/health")
+        assert h.status_code == 200
+        assert h.headers["X-Content-Type-Options"] == "nosniff"
+        assert h.headers["X-Frame-Options"] == "DENY"
+        assert "X-Request-ID" in h.headers
+        assert h.json()["auth_required"] is True
+
+        # Missing Bearer token rejected with 401
+        unauth = client.post(
+            "/api/v1/analyze",
+            json={"tenant_id": "t", "user_id": "u", "session_id": "s", "query": "Show Q3 ARR"},
+        )
+        assert unauth.status_code == 401
+
+        # Valid Bearer token succeeds + routes Snowflake ticker
+        authed = client.post(
+            "/api/v1/analyze",
+            headers={"Authorization": "Bearer prod-token-123"},
+            json={
+                "tenant_id": "t",
+                "user_id": "u",
+                "session_id": "s-snow",
+                "query": "Compare 2026-Q2 ARR against Snowflake 10-K revenue",
+                "include_chart": True,
+            },
+        )
+        assert authed.status_code == 200
+        assert "0001640147-26-000021" in authed.json()["sec_accessions"]
+
+        # Mounted stateless 2026-07-28 MCP health checks
+        assert client.get("/api/mcp/postgres/health").status_code == 200
+        assert client.get("/api/mcp/sec/health").status_code == 200
+        assert client.get("/api/mcp/web/health").status_code == 200
+        m = client.get("/api/v1/metrics").json()
+        assert m["verified_skill_count"] == 4
+        assert m["llm_gateway"]["circuit_state"] == "CLOSED"
+
+
+def test_persistent_dataset_and_image_stores_survive_restart(tmp_path: Path) -> None:
+    import io
+    from PIL import Image
+    from src.tools.dataset_store import SignedDatasetStore
+    from src.tools.ssrf_image_proxy import SSRFSafeImageProxy
+
+    ds_db = tmp_path / "ds.db"
+    img_db = tmp_path / "img.db"
+
+    store1 = SignedDatasetStore("secret-32-bytes-key-for-persistence", db_path=ds_db)
+    ref = store1.put([{"fiscal_quarter": "2026-Q3", "ending_arr": 13_720_000.0}])["dataset_ref_id"]
+
+    store2 = SignedDatasetStore("secret-32-bytes-key-for-persistence", db_path=ds_db)
+    assert store2.get(ref).rows[0]["ending_arr"] == 13_720_000.0
+
+    buf = io.BytesIO()
+    Image.new("RGB", (20, 20), color=(5, 10, 15)).save(buf, format="PNG")
+    proxy1 = SSRFSafeImageProxy(db_path=img_db)
+    asset = proxy1.register_verified_bytes(buf.getvalue(), source_host="data.sec.gov", caption="Test")
+
+    proxy2 = SSRFSafeImageProxy(db_path=img_db)
+    loaded = proxy2.get_asset(asset.opaque_id)
+    assert loaded is not None and loaded.content.startswith(b"\x89PNG")
+
+
+def test_openai_compatible_chat_model_payload_parsing() -> None:
+    from src.orchestrator.chat_models import _parse_openai_response
+
+    parsed = _parse_openai_response(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_abc",
+                                "function": {
+                                    "name": "mcp_pg_execute_readonly_sql",
+                                    "arguments": '{"sql": "SELECT 1 FROM sem_finance_v_mrr_movements"}',
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+    )
+    msg = parsed.generations[0].message
+    assert msg.tool_calls[0]["name"] == "mcp_pg_execute_readonly_sql"
+    assert "sem_finance_v_mrr_movements" in msg.tool_calls[0]["args"]["sql"]
+
+
+@pytest.mark.asyncio
+async def test_resilient_llm_gateway_circuit_breaker_and_failover() -> None:
+    import httpx
+    from src.orchestrator.llm_gateway import ResilientLLMGateway
+
+    fake_now = [100.0]
+    gw = ResilientLLMGateway(
+        failure_threshold=2,
+        recovery_timeout_seconds=30.0,
+        max_retries=1,
+        base_backoff_seconds=0.001,
+        clock=lambda: fake_now[0],
+    )
+
+    calls: list[str] = []
+
+    async def flaky_invoker(model_name: str) -> str:
+        calls.append(model_name)
+        if model_name == "primary-model":
+            req = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+            resp = httpx.Response(529, request=req)
+            raise httpx.HTTPStatusError("Overloaded", request=req, response=resp)
+        return f"ok:{model_name}"
+
+    # Fails twice on primary (1 retry), opens circuit, and fails over to fallback model
+    out1 = await gw.call_with_resilience(
+        primary_model="primary-model",
+        fallback_model="fallback-model",
+        invoker=flaky_invoker,
+    )
+    assert out1 == "ok:fallback-model"
+    assert gw.breaker.state == "OPEN"
+
+    # Next call fast-fails at 0ms directly to fallback without calling primary
+    calls.clear()
+    out2 = await gw.call_with_resilience(
+        primary_model="primary-model",
+        fallback_model="fallback-model",
+        invoker=flaky_invoker,
+    )
+    assert out2 == "ok:fallback-model"
+    assert calls == ["fallback-model"]
+    assert gw.metrics.fast_fails_total == 1
+
+    # Advance clock past recovery timeout -> HALF_OPEN
+    fake_now[0] += 35.0
+    assert gw.breaker.state == "HALF_OPEN"
+
+
+@pytest.mark.asyncio
+async def test_web_search_mcp_spotlighting_and_origin_guard() -> None:
+    from src.mcp_servers.web_search_server import create_web_search_mcp_app
+
+    app = create_web_search_mcp_app(
+        tavily_api_key=None,
+        brave_api_key=None,
+        allowed_origins={"http://localhost:3001"},
+    )
+    with TestClient(app) as client:
+        bad = client.post(
+            "/mcp",
+            headers={"Origin": "https://evil.attacker"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        )
+        assert bad.status_code == 403
+
+        ok = client.post(
+            "/mcp",
+            headers={"Origin": "http://localhost:3001"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "mcp_tavily_finance_search", "arguments": {"query": "Datadog earnings"}},
+            },
+        )
+        assert ok.status_code == 200
+        sc = ok.json()["result"]["structuredContent"]
+        assert "<<<UNTRUSTED_EXTERNAL_DATA" in sc["results"][0]["spotlit_content"]

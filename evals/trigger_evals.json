@@ -1,0 +1,15 @@
+{
+  "description": "Balanced routing evaluation set (should-trigger vs should-not-trigger across branches)",
+  "cases": [
+    {"query": "Compute our Q3 internal SaaS ARR, NRR, and GRR", "expected_branches": ["sql_branch", "kpi_branch"]},
+    {"query": "Compare our Q3 internal ARR against Datadog's latest 10-K revenue", "expected_branches": ["sql_branch", "web_branch", "kpi_branch"]},
+    {"query": "Pull Datadog's latest 10-Q and 10-K SEC EDGAR revenue filings", "expected_branches": ["web_branch"]},
+    {"query": "Plot an interactive waterfall chart of Q3 ARR movements", "expected_branches": ["sql_branch", "kpi_branch"], "expected_chart": true},
+    {"query": "Check our ASC 606 recognized revenue for 2026-Q2 vs 2026-Q3", "expected_branches": ["sql_branch", "kpi_branch"]},
+    {"query": "Find a verified earnings slide visual for Datadog", "expected_branches": ["web_branch"], "expected_chart": true},
+    {"query": "What is our Q3 Rule of 40 and CAC payback?", "expected_branches": ["sql_branch", "kpi_branch"]},
+    {"query": "Show peer 10-K filings for competitor benchmarks", "expected_branches": ["web_branch"]},
+    {"query": "Export Q3 SaaS ARR board pack for CFO approval", "expected_branches": ["sql_branch", "kpi_branch"], "expected_hitl": true},
+    {"query": "Compare Q3 cohort churn and GRR erosion", "expected_branches": ["sql_branch", "kpi_branch"]}
+  ]
+}

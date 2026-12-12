@@ -1,0 +1,12 @@
+{
+  "chart_type": "waterfall",
+  "required_buckets": [
+    "Starting ARR",
+    "New ARR",
+    "Expansion ARR",
+    "Contraction ARR",
+    "Churned ARR",
+    "Ending ARR"
+  ],
+  "currency_format": "$M"
+}

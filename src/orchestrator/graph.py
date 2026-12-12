@@ -1,0 +1,218 @@
+"""Parallel LangGraph finance workflow dispatching compiled specialist & synthesizer subgraphs."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send, interrupt
+
+from src.mcp_servers.postgres_views_server import PostgresViewsMCPService
+from src.mcp_servers.sec_edgar_server import SECEdgarMCPService
+from src.mcp_servers.web_search_server import WebSearchMCPService
+from src.middleware.audit_ledger import AppendOnlyAuditLedger
+from src.middleware.skill_loader import RoleScopedSkillRegistry
+from src.orchestrator.hooks import HOST_BRANCH_RBAC
+from src.orchestrator.llm_gateway import ResilientLLMGateway
+from src.orchestrator.router import route_finance_query
+from src.orchestrator.state import BranchTaskInput, FinanceState
+from src.orchestrator.subgraphs import (
+    build_sql_analyst_subgraph,
+    build_synthesizer_subgraph,
+    build_web_researcher_subgraph,
+)
+from src.tools.dataset_store import SignedDatasetStore
+from src.tools.ssrf_image_proxy import SSRFSafeImageProxy
+
+
+logger = logging.getLogger("finops.graph")
+
+
+def _emit_custom_event(event_type: str, payload: dict[str, Any]) -> None:
+    try:
+        writer = get_stream_writer()
+        writer({"event": event_type, "data": payload})
+    except Exception:
+        pass
+
+
+def _emit_log(stage: str, message: str) -> None:
+    logger.info("[%s] %s", stage, message)
+    _emit_custom_event("trace_log", {"stage": stage, "message": message})
+
+
+class FinanceOrchestratorRuntime:
+    """Wires verified skills, MCP services, resilient LLM gateway, and LangGraph subgraphs."""
+
+    def __init__(
+        self,
+        *,
+        skills_dir: Path,
+        skills_lock_path: Path,
+        db_path: Path,
+        audit_db_path: Path,
+        secret_key: str,
+        sec_user_agent: str,
+        sec_max_rps: float = 8.0,
+        dataset_db_path: Path | None = None,
+        image_cache_db_path: Path | None = None,
+        llm_api_key: str | None = None,
+        llm_base_url: str = "https://api.openai.com/v1",
+        llm_model: str = "gpt-4o-mini",
+        llm_fallback_model: str | None = None,
+        sec_live_mode: bool = False,
+        tavily_api_key: str | None = None,
+        brave_api_key: str | None = None,
+    ) -> None:
+        self.skills_dir = skills_dir
+        self.llm_api_key = llm_api_key
+        self.llm_base_url = llm_base_url
+        self.llm_model = llm_model
+        self.llm_fallback_model = llm_fallback_model
+        self.sec_live_mode = sec_live_mode
+        self.llm_mode = f"live:{llm_model}" if llm_api_key else "offline-deterministic"
+        self.gateway = ResilientLLMGateway()
+
+        self.registry = RoleScopedSkillRegistry(
+            skills_dir=skills_dir,
+            lock_path=skills_lock_path,
+            branch_tool_rbac=HOST_BRANCH_RBAC,
+        )
+        self.dataset_store = SignedDatasetStore(secret_key=secret_key, db_path=dataset_db_path)
+        self.postgres_mcp = PostgresViewsMCPService(db_path=db_path, dataset_store=self.dataset_store)
+        self.sec_mcp = SECEdgarMCPService(user_agent=sec_user_agent, max_rps=sec_max_rps)
+        self.web_search_mcp = WebSearchMCPService(
+            tavily_api_key=tavily_api_key,
+            brave_api_key=brave_api_key,
+        )
+        self.image_proxy = SSRFSafeImageProxy(db_path=image_cache_db_path)
+        self.audit_ledger = AppendOnlyAuditLedger(audit_db_path)
+        self.theme_path = skills_dir / "executive-plotly-viz" / "assets" / "plotly_theme.json"
+
+    def build_graph(self, checkpointer: Any | None = None):
+        builder = StateGraph(FinanceState)
+
+        sql_subgraph = build_sql_analyst_subgraph(
+            registry=self.registry,
+            postgres_mcp=self.postgres_mcp,
+            llm_api_key=self.llm_api_key,
+            llm_base_url=self.llm_base_url,
+            llm_model=self.llm_model,
+            llm_fallback_model=self.llm_fallback_model,
+            gateway=self.gateway,
+        )
+        web_subgraph = build_web_researcher_subgraph(
+            registry=self.registry,
+            sec_mcp=self.sec_mcp,
+            image_proxy=self.image_proxy,
+            web_search_mcp=self.web_search_mcp,
+            sec_live_mode=self.sec_live_mode,
+            llm_api_key=self.llm_api_key,
+            llm_base_url=self.llm_base_url,
+            llm_model=self.llm_model,
+            llm_fallback_model=self.llm_fallback_model,
+            gateway=self.gateway,
+        )
+        synth_subgraph = build_synthesizer_subgraph(
+            registry=self.registry,
+            dataset_store=self.dataset_store,
+            theme_path=self.theme_path,
+            llm_api_key=self.llm_api_key,
+            llm_base_url=self.llm_base_url,
+            llm_model=self.llm_model,
+            llm_fallback_model=self.llm_fallback_model,
+            gateway=self.gateway,
+        )
+
+        async def route_node(state: FinanceState) -> dict[str, Any]:
+            plan = route_finance_query(state["query"], require_hitl=state.get("require_hitl", False))
+            _emit_log(
+                "route",
+                f"branches={plan.selected_branches} quarter={plan.fiscal_quarter} cik={plan.cik} chart={plan.include_chart} hitl={plan.require_hitl}",
+            )
+            return {
+                "selected_branches": plan.selected_branches,
+                "fiscal_quarter": plan.fiscal_quarter,
+                "cik": plan.cik,
+                "include_chart": plan.include_chart or state.get("include_chart", False),
+                "require_hitl": plan.require_hitl,
+            }
+
+        def dispatch_branches(state: FinanceState) -> list[Send]:
+            sends: list[Send] = []
+            for branch in state["selected_branches"]:
+                scoped: BranchTaskInput = {
+                    "branch_id": branch,
+                    "query": state["query"],
+                    "fiscal_quarter": state["fiscal_quarter"],
+                    "cik": state.get("cik"),
+                    "include_chart": state.get("include_chart", False),
+                    "trace_id": state["trace_id"],
+                    "thread_id": state["thread_id"],
+                    "user_id": state["user_id"],
+                }
+                sends.append(Send(branch, scoped))
+            return sends
+
+        async def kpi_branch_node(branch_input: BranchTaskInput) -> dict[str, Any]:
+            return {
+                "skill_audit_events": {
+                    "kpi_branch": {
+                        "branch_scope": "host_math_isolated",
+                        "network_egress": False,
+                        "db_credentials": False,
+                    }
+                }
+            }
+
+        async def hitl_gate_node(state: FinanceState) -> dict[str, Any]:
+            decision: dict[str, Any] = {"approved": True, "mode": "auto"}
+            if state.get("require_hitl"):
+                sql_branch = (state.get("sql_results") or {}).get("sql_branch") or {}
+                preview = {
+                    "action": "export_executive_finance_brief",
+                    "fiscal_quarter": state["fiscal_quarter"],
+                    "validated_sql": sql_branch.get("mrr_validated_sql"),
+                    "sec_accessions": state.get("sec_accessions", []),
+                    "dataset_refs": state.get("dataset_refs", []),
+                    "kpi_summary": state.get("kpi_summary"),
+                }
+                _emit_custom_event("hitl_interrupt", preview)
+                decision = interrupt(preview)
+
+            skill_digests = {name: s.sha256 for name, s in self.registry.skills.items()}
+            sql_branch = (state.get("sql_results") or {}).get("sql_branch") or {}
+            audit_id = self.audit_ledger.record(
+                trace_id=state["trace_id"],
+                thread_id=state["thread_id"],
+                user_id=state["user_id"],
+                event_type="executive_finance_brief",
+                skill_digests=skill_digests,
+                validated_sql=sql_branch.get("mrr_validated_sql"),
+                sec_accessions=state.get("sec_accessions", []),
+                kpi_payload=state.get("kpi_summary"),
+                guardrail_status="PASS" if (state.get("audit_report") or {}).get("provenance_verified") else "WARN",
+                hitl_decision=str(decision),
+            )
+            _emit_log("audit", f"Committed WORM ledger row #{audit_id} (decision={decision})")
+            return {"hitl_decision": decision}
+
+        builder.add_node("route", route_node)
+        builder.add_node("sql_branch", sql_subgraph)
+        builder.add_node("web_branch", web_subgraph)
+        builder.add_node("kpi_branch", kpi_branch_node)
+        builder.add_node("synthesize", synth_subgraph)
+        builder.add_node("hitl_gate", hitl_gate_node)
+
+        builder.add_edge(START, "route")
+        builder.add_conditional_edges("route", dispatch_branches, ["sql_branch", "web_branch", "kpi_branch"])
+        builder.add_edge("sql_branch", "synthesize")
+        builder.add_edge("web_branch", "synthesize")
+        builder.add_edge("kpi_branch", "synthesize")
+        builder.add_edge("synthesize", "hitl_gate")
+        builder.add_edge("hitl_gate", END)
+
+        return builder.compile(checkpointer=checkpointer)

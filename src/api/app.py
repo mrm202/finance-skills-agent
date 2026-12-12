@@ -1,0 +1,356 @@
+"""FastAPI SSE streaming gateway, HITL resume, SSRF asset proxy, MCP endpoints, and security middleware."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from langgraph.types import Command
+from pydantic import BaseModel, Field
+from sse_starlette.sse import EventSourceResponse
+
+from src.config import Settings, build_tenant_thread_id, settings as default_settings
+from src.data.seed_db import ensure_seeded_database
+from src.mcp_servers.postgres_views_server import create_postgres_mcp_app
+from src.mcp_servers.sec_edgar_server import create_sec_edgar_mcp_app
+from src.mcp_servers.web_search_server import create_web_search_mcp_app
+from src.middleware.guardrails import SessionGuardrailTracker
+from src.middleware.security_headers import SecurityHeadersMiddleware, SlidingWindowRateLimiter
+from src.middleware.sql_ast_guard import SQLSecurityError, validate_and_normalize_sql
+from src.orchestrator.graph import FinanceOrchestratorRuntime
+from src.orchestrator.persistence import (
+    ThreadConcurrencyError,
+    ThreadMutexRegistry,
+    checkpointer_lifespan,
+)
+from src.tools.ssrf_image_proxy import SSRFSecurityError, canonicalize_https_url, is_forbidden_ip
+
+
+class AnalyzeRequest(BaseModel):
+    tenant_id: str = Field(..., min_length=1, max_length=64)
+    user_id: str = Field(..., min_length=1, max_length=64)
+    session_id: str = Field(..., min_length=1, max_length=64)
+    query: str = Field(..., min_length=3, max_length=4000)
+    include_chart: bool = True
+    require_hitl: bool = False
+
+
+class ResumeRequest(BaseModel):
+    tenant_id: str = Field(..., min_length=1, max_length=64)
+    user_id: str = Field(..., min_length=1, max_length=64)
+    session_id: str = Field(..., min_length=1, max_length=64)
+    approved: bool
+    reviewer_note: str = ""
+
+
+class SQLProbeRequest(BaseModel):
+    sql: str = Field(..., min_length=1, max_length=4000)
+
+
+class SSRFProbeRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2000)
+
+
+def _build_initial_state(
+    *,
+    trace_id: str,
+    thread_id: str,
+    req: AnalyzeRequest,
+    sanitized_query: str,
+) -> dict[str, Any]:
+    """Construct the initial LangGraph FinanceState payload."""
+    return {
+        "trace_id": trace_id,
+        "thread_id": thread_id,
+        "user_id": req.user_id,
+        "query": sanitized_query,
+        "fiscal_quarter": "2026-Q3",
+        "cik": None,
+        "selected_branches": [],
+        "include_chart": req.include_chart,
+        "require_hitl": req.require_hitl,
+        "sql_results": {},
+        "web_findings": {},
+        "validated_images": {},
+        "skill_audit_events": {},
+        "dataset_refs": [],
+        "sec_accessions": [],
+        "allowed_proxy_paths": [],
+        "kpi_summary": None,
+        "chart_spec": None,
+        "draft_narrative": "",
+        "final_narrative": "",
+        "audit_report": None,
+        "hitl_decision": None,
+    }
+
+
+def _configure_logging() -> logging.Logger:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+    return logging.getLogger("finops.api")
+
+
+logger = _configure_logging()
+
+
+def create_app(app_settings: Settings | None = None) -> FastAPI:
+    cfg = app_settings or default_settings
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        ensure_seeded_database(cfg.sqlite_db_path)
+        runtime = FinanceOrchestratorRuntime(
+            skills_dir=cfg.skills_dir,
+            skills_lock_path=cfg.skills_lock_path,
+            db_path=cfg.sqlite_db_path,
+            audit_db_path=cfg.audit_db_path,
+            dataset_db_path=cfg.dataset_db_path,
+            image_cache_db_path=cfg.image_cache_db_path,
+            secret_key=cfg.app_secret_key,
+            sec_user_agent=cfg.sec_edgar_user_agent,
+            sec_max_rps=cfg.sec_max_rps,
+            llm_api_key=cfg.resolved_llm_api_key(),
+            llm_base_url=cfg.llm_base_url,
+            llm_model=cfg.llm_model,
+            llm_fallback_model=cfg.llm_fallback_model,
+            sec_live_mode=cfg.sec_live_mode,
+            tavily_api_key=cfg.tavily_api_key,
+            brave_api_key=cfg.brave_api_key,
+        )
+        async with checkpointer_lifespan(
+            sqlite_path=cfg.checkpoint_db_path,
+            database_url=cfg.database_url,
+        ) as checkpointer:
+            app.state.cfg = cfg
+            app.state.runtime = runtime
+            app.state.graph = runtime.build_graph(checkpointer=checkpointer)
+            app.state.guardrails = SessionGuardrailTracker()
+            app.state.thread_mutex = ThreadMutexRegistry()
+            yield
+
+    app = FastAPI(
+        title="Build at Damco — Boundary-Enforced Finance AI",
+        version="0.2.0",
+        lifespan=lifespan,
+    )
+    app.add_middleware(SecurityHeadersMiddleware, rate_limiter=SlidingWindowRateLimiter(max_requests=60, window_seconds=60))
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(cfg.allowed_origins_set()),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def verify_api_auth(authorization: str | None = Header(default=None)) -> None:
+        if not cfg.api_auth_token:
+            return
+        expected = f"Bearer {cfg.api_auth_token}"
+        if not authorization or not hmac.compare_digest(authorization, expected):
+            raise HTTPException(status_code=401, detail="Invalid or missing API Bearer token")
+
+    from src.tools.dataset_store import SignedDatasetStore
+
+    mcp_dataset_store = SignedDatasetStore(secret_key=cfg.app_secret_key, db_path=cfg.dataset_db_path)
+    app.mount(
+        "/api/mcp/postgres",
+        create_postgres_mcp_app(
+            db_path=cfg.sqlite_db_path,
+            dataset_store=mcp_dataset_store,
+            allowed_origins=cfg.allowed_origins_set(),
+        ),
+    )
+    app.mount(
+        "/api/mcp/sec",
+        create_sec_edgar_mcp_app(
+            user_agent=cfg.sec_edgar_user_agent,
+            allowed_origins=cfg.allowed_origins_set(),
+            max_rps=cfg.sec_max_rps,
+        ),
+    )
+    app.mount(
+        "/api/mcp/web",
+        create_web_search_mcp_app(
+            tavily_api_key=cfg.tavily_api_key,
+            brave_api_key=cfg.brave_api_key,
+            allowed_origins=cfg.allowed_origins_set(),
+        ),
+    )
+
+    @app.get("/health")
+    @app.get("/api/v1/health")
+    async def health() -> dict[str, Any]:
+        runtime: FinanceOrchestratorRuntime = app.state.runtime
+        return {
+            "status": "ok",
+            "environment": cfg.app_env,
+            "llm_mode": runtime.llm_mode,
+            "auth_required": bool(cfg.api_auth_token),
+            "persistence": "postgres" if cfg.database_url else "sqlite",
+            "verified_skills": {name: s.sha256 for name, s in runtime.registry.skills.items()},
+        }
+
+    @app.get("/api/v1/metrics")
+    async def metrics() -> dict[str, Any]:
+        runtime: FinanceOrchestratorRuntime = app.state.runtime
+        return {
+            "llm_gateway": runtime.gateway.metrics.snapshot(runtime.gateway.breaker),
+            "verified_skill_count": len(runtime.registry.skills),
+            "persistence": "postgres" if cfg.database_url else "sqlite",
+        }
+
+    @app.post("/api/v1/analyze", dependencies=[Depends(verify_api_auth)])
+    async def analyze_sync(req: AnalyzeRequest) -> dict[str, Any]:
+        thread_id = build_tenant_thread_id(req.tenant_id, req.user_id, req.session_id)
+        guard_res = app.state.guardrails.inspect_ingress(thread_id, req.query)
+        if guard_res.blocked:
+            raise HTTPException(status_code=400, detail=guard_res.reason)
+
+        trace_id = uuid.uuid4().hex
+        initial_state = _build_initial_state(
+            trace_id=trace_id,
+            thread_id=thread_id,
+            req=req,
+            sanitized_query=guard_res.sanitized_text,
+        )
+        config = {"configurable": {"thread_id": thread_id}}
+        try:
+            async with app.state.thread_mutex.acquire(thread_id):
+                result = await app.state.graph.ainvoke(
+                    initial_state,
+                    config=config,
+                    durability="sync",
+                )
+        except ThreadConcurrencyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        return {
+            "trace_id": trace_id,
+            "thread_id": thread_id,
+            "interrupted": "__interrupt__" in result,
+            "interrupt_payload": [i.value for i in result.get("__interrupt__", [])] if "__interrupt__" in result else None,
+            "final_narrative": result.get("final_narrative"),
+            "kpi_summary": result.get("kpi_summary"),
+            "chart_spec": result.get("chart_spec"),
+            "validated_images": result.get("validated_images"),
+            "sql_results": result.get("sql_results"),
+            "sec_accessions": result.get("sec_accessions"),
+            "audit_report": result.get("audit_report"),
+            "hitl_decision": result.get("hitl_decision"),
+        }
+
+    @app.post("/api/v1/analyze/resume", dependencies=[Depends(verify_api_auth)])
+    async def resume_hitl(req: ResumeRequest) -> dict[str, Any]:
+        thread_id = build_tenant_thread_id(req.tenant_id, req.user_id, req.session_id)
+        config = {"configurable": {"thread_id": thread_id}}
+        try:
+            async with app.state.thread_mutex.acquire(thread_id):
+                result = await app.state.graph.ainvoke(
+                    Command(resume={"approved": req.approved, "reviewer_note": req.reviewer_note}),
+                    config=config,
+                    durability="sync",
+                )
+        except ThreadConcurrencyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        return {
+            "thread_id": thread_id,
+            "final_narrative": result.get("final_narrative"),
+            "hitl_decision": result.get("hitl_decision"),
+        }
+
+    @app.post("/api/v1/analyze/stream", dependencies=[Depends(verify_api_auth)])
+    async def analyze_stream(request: Request, req: AnalyzeRequest) -> EventSourceResponse:
+        thread_id = build_tenant_thread_id(req.tenant_id, req.user_id, req.session_id)
+        guard_res = app.state.guardrails.inspect_ingress(thread_id, req.query)
+        if guard_res.blocked:
+            raise HTTPException(status_code=400, detail=guard_res.reason)
+
+        trace_id = uuid.uuid4().hex
+        initial_state = _build_initial_state(
+            trace_id=trace_id,
+            thread_id=thread_id,
+            req=req,
+            sanitized_query=guard_res.sanitized_text,
+        )
+        config = {"configurable": {"thread_id": thread_id}}
+
+        async def event_generator() -> AsyncIterator[dict[str, str]]:
+            logger.info("[stream] Started trace=%s thread=%s query=%r", trace_id[:12], thread_id[:24], guard_res.sanitized_text[:80])
+            try:
+                async with app.state.thread_mutex.acquire(thread_id):
+                    async for chunk in app.state.graph.astream(
+                        initial_state,
+                        config=config,
+                        stream_mode=["updates", "custom"],
+                        subgraphs=True,
+                        version="v2",
+                        durability="sync",
+                    ):
+                        if await request.is_disconnected():
+                            logger.warning("[stream] Client disconnected trace=%s", trace_id[:12])
+                            break
+                        yield {"event": "langgraph", "data": json.dumps(chunk, default=str)}
+                logger.info("[stream] Completed trace=%s", trace_id[:12])
+                yield {"event": "done", "data": json.dumps({"trace_id": trace_id, "thread_id": thread_id})}
+            except Exception as exc:
+                logger.exception("[stream] Error trace=%s: %s", trace_id[:12], exc)
+                yield {"event": "error", "data": json.dumps({"detail": str(exc)})}
+
+        return EventSourceResponse(
+            event_generator(),
+            headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+        )
+
+    @app.get("/api/v1/assets/img/{opaque_id}")
+    async def get_proxied_image(opaque_id: str) -> Response:
+        asset = app.state.runtime.image_proxy.get_asset(opaque_id)
+        if asset is None:
+            raise HTTPException(status_code=404, detail="Proxied image not found or expired")
+        return Response(
+            content=asset.content,
+            media_type=asset.media_type,
+            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=300"},
+        )
+
+    @app.get("/api/v1/audit/{tenant_id}/{user_id}/{session_id}", dependencies=[Depends(verify_api_auth)])
+    async def get_audit_trail(tenant_id: str, user_id: str, session_id: str) -> dict[str, Any]:
+        thread_id = build_tenant_thread_id(tenant_id, user_id, session_id)
+        records = app.state.runtime.audit_ledger.list_by_thread(thread_id)
+        return {"thread_id": thread_id, "records": records}
+
+    @app.post("/api/v1/security/test-sql")
+    async def test_sql_guard(req: SQLProbeRequest) -> dict[str, Any]:
+        try:
+            normalized = validate_and_normalize_sql(req.sql)
+            return {"allowed": True, "normalized_sql": normalized, "error": None}
+        except SQLSecurityError as exc:
+            return {"allowed": False, "normalized_sql": None, "error": str(exc)}
+
+    @app.post("/api/v1/security/test-ssrf")
+    async def test_ssrf_guard(req: SSRFProbeRequest) -> dict[str, Any]:
+        candidate = req.url.strip()
+        try:
+            try:
+                if is_forbidden_ip(candidate):
+                    return {"allowed": False, "error": f"Forbidden/transition IP blocked: {candidate}"}
+            except ValueError:
+                pass
+            canonical, host, _ = canonicalize_https_url(candidate)
+            return {"allowed": True, "canonical_url": canonical, "host": host, "error": None}
+        except SSRFSecurityError as exc:
+            return {"allowed": False, "error": str(exc)}
+
+    return app
+
+
+app = create_app()

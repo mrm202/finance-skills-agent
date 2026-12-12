@@ -1,0 +1,39 @@
+name: CI Quality & Security Gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend-and-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: pip install -e ".[dev]"
+      - name: Verify SHA-256 skills.lock.json manifest
+        run: python -c "from pathlib import Path; from src.middleware.skill_loader import verify_skill_manifest; verify_skill_manifest(Path('skills'), Path('skills.lock.json')); print('Skills manifest verified')"
+      - name: Run pytest suite
+        run: pytest -v
+      - name: Run paired finance evals
+        run: python -m evals.paired_finance_bench
+      - name: Run OWASP red-team regression suite
+        run: python -m evals.owasp_redteam_tests
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Node dependencies
+        run: npm ci
+      - name: TypeScript typecheck
+        run: npm run typecheck
+      - name: Next.js production build
+        run: npm run build
