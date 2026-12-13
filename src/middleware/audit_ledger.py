@@ -93,7 +93,8 @@ class AppendOnlyAuditLedger:
         hitl_decision: str | None = None,
     ) -> int:
         now = datetime.now(timezone.utc).isoformat()
-        with closing(sqlite3.connect(self.db_path)) as conn:
+        with closing(sqlite3.connect(self.db_path, timeout=5.0)) as conn:
+            conn.execute("PRAGMA busy_timeout = 5000;")
             cur = conn.execute(
                 """
                 INSERT INTO financial_decision_audit (
@@ -120,7 +121,8 @@ class AppendOnlyAuditLedger:
             return int(cur.lastrowid)
 
     def list_by_thread(self, thread_id: str) -> list[dict[str, Any]]:
-        with closing(sqlite3.connect(self.db_path)) as conn:
+        with closing(sqlite3.connect(self.db_path, timeout=5.0)) as conn:
+            conn.execute("PRAGMA busy_timeout = 5000;")
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT * FROM financial_decision_audit WHERE thread_id = ? ORDER BY id ASC",

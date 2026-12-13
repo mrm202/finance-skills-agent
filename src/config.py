@@ -29,8 +29,6 @@ class Settings(BaseSettings):
     audit_db_path: Path = Field(default=RUNTIME_DATA_DIR / "audit_ledger.db")
     dataset_db_path: Path = Field(default=RUNTIME_DATA_DIR / "datasets_cache.db")
     image_cache_db_path: Path = Field(default=RUNTIME_DATA_DIR / "images_cache.db")
-    dataset_db_path: Path = Field(default=RUNTIME_DATA_DIR / "datasets_cache.db")
-    image_cache_db_path: Path = Field(default=RUNTIME_DATA_DIR / "images_cache.db")
     market_cache_db_path: Path = Field(default=RUNTIME_DATA_DIR / "market_cache.db")
     market_cache_ttl_seconds: int = 900
 

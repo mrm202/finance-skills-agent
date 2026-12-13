@@ -58,8 +58,8 @@ EXCLUDE_SUFFIXES = {
 INCLUDE_EXTENSIONS = {
     ".py",
     ".md",
-    ".js", "jsx",
-    ".ts", ".tsx",
+    # ".js", "jsx",
+    # ".ts", ".tsx",
     # ".yaml", ".yml", ".json"
 }
 

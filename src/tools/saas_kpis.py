@@ -144,12 +144,22 @@ def calc_saas_kpis(payload: SaaSKPIInput) -> SaaSKPIResult:
 def calc_variance_bridge_from_dataset(
     store: SignedDatasetStore,
     dataset_ref_id: str,
+    *,
+    fiscal_quarter: str | None = None,
 ) -> dict[str, Any]:
     """Hydrate verified SQL rows from dataset_ref_id and compute ARR waterfall bucket totals."""
     dataset = store.get(dataset_ref_id)
     rows = dataset.rows
     if not rows:
         raise ValueError(f"Dataset {dataset_ref_id} contains zero rows")
+    quarters = sorted({str(r["fiscal_quarter"]) for r in rows if r.get("fiscal_quarter")})
+    if fiscal_quarter:
+        rows = [r for r in rows if str(r.get("fiscal_quarter")) == fiscal_quarter]
+        if not rows:
+            raise ValueError(f"Dataset {dataset_ref_id} contains zero rows for fiscal_quarter='{fiscal_quarter}'")
+    elif len(quarters) > 1:
+        latest_q = quarters[-1]
+        rows = [r for r in rows if str(r.get("fiscal_quarter")) == latest_q]
 
     starting = round(sum(float(r.get("starting_arr", 0.0)) for r in rows), 2)
     new_arr = round(sum(float(r.get("new_arr", 0.0)) for r in rows), 2)

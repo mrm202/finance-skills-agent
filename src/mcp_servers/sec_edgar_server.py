@@ -144,9 +144,22 @@ def normalize_cik(raw_cik: str) -> str:
     return digits.zfill(10)
 
 
+def _dedup_by_period(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_period: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in items:
+        key = (str(item["start"]), str(item["end"]))
+        prev = by_period.get(key)
+        rank = (str(item.get("filed") or ""), str(item.get("accn") or ""))
+        prev_rank = (str(prev.get("filed") or ""), str(prev.get("accn") or "")) if prev else ("", "")
+        if prev is None or rank >= prev_rank:
+            by_period[key] = item
+    return list(by_period.values())
+
+
 def extract_quarterly_and_q4_revenues(company_facts: dict[str, Any]) -> dict[str, Any]:
     """Normalize XBRL revenue facts by start/end dates and derive Q4 = FY(10-K) - 9M(Q3 10-Q)."""
-    us_gaap = company_facts.get("facts", {}).get("us-gaap", {})
+    facts = company_facts.get("facts", {})
+    us_gaap = facts.get("us-gaap", {})
     selected_tag = None
     entries: list[dict[str, Any]] = []
     for tag in XBRL_REVENUE_TAG_PRECEDENCE:
@@ -156,11 +169,18 @@ def extract_quarterly_and_q4_revenues(company_facts: dict[str, Any]) -> dict[str
             break
 
     if not selected_tag:
-        raise KeyError("No recognized US-GAAP revenue XBRL tag found")
+        ifrs = facts.get("ifrs-full", {})
+        if "Revenue" in ifrs:
+            selected_tag = "ifrs-full:Revenue"
+            units = ifrs["Revenue"].get("units", {})
+            entries = units.get("USD") or next(iter(units.values()), [])
 
-    quarterly: list[dict[str, Any]] = []
-    nine_month: list[dict[str, Any]] = []
-    full_year: list[dict[str, Any]] = []
+    if not selected_tag:
+        raise KeyError("No recognized US-GAAP or IFRS revenue XBRL tag found")
+
+    raw_q: list[dict[str, Any]] = []
+    raw_nm: list[dict[str, Any]] = []
+    raw_fy: list[dict[str, Any]] = []
 
     for item in entries:
         start_str = item.get("start")
@@ -172,21 +192,26 @@ def extract_quarterly_and_q4_revenues(company_facts: dict[str, Any]) -> dict[str
         days = (end_dt - start_dt).days
 
         if 75 <= days <= 105 and item.get("form") == "10-Q":
-            quarterly.append(
-                {
-                    "period_start": start_str,
-                    "period_end": end_str,
-                    "duration_days": days,
-                    "revenue_usd": float(item["val"]),
-                    "form": item["form"],
-                    "accession_number": item["accn"],
-                    "derived": False,
-                }
-            )
+            raw_q.append(item)
         elif 250 <= days <= 290 and item.get("form") == "10-Q":
-            nine_month.append(item)
-        elif 350 <= days <= 380 and item.get("form") == "10-K":
-            full_year.append(item)
+            raw_nm.append(item)
+        elif 350 <= days <= 380 and item.get("form") in ("10-K", "20-F"):
+            raw_fy.append(item)
+
+    quarterly: list[dict[str, Any]] = [
+        {
+            "period_start": item["start"],
+            "period_end": item["end"],
+            "duration_days": (date.fromisoformat(item["end"]) - date.fromisoformat(item["start"])).days,
+            "revenue_usd": float(item["val"]),
+            "form": item["form"],
+            "accession_number": item["accn"],
+            "derived": False,
+        }
+        for item in _dedup_by_period(raw_q)
+    ]
+    nine_month = _dedup_by_period(raw_nm)
+    full_year = _dedup_by_period(raw_fy)
 
     # Derive standalone Q4 flows for every FY 10-K matching a 9M 10-Q (handles Jan/Jun/Dec fiscal years)
     for fy_item in full_year:
@@ -246,7 +271,10 @@ SEC_MCP_TOOLS = [
         "description": "Retrieve recent SEC filing metadata and accession numbers for a CIK.",
         "inputSchema": {
             "type": "object",
-            "properties": {"cik": {"type": "string"}},
+            "properties": {
+                "cik": {"type": "string"},
+                "live": {"type": "boolean", "default": False},
+            },
             "required": ["cik"],
             "additionalProperties": False,
         },

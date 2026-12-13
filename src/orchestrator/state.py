@@ -29,11 +29,11 @@ def append_unique_strings(
 
 
 class BranchTaskInput(TypedDict):
-    """Scoped input passed via LangGraph Send() so branches never inherit full parent state."""
-
     branch_id: str
     query: str
     fiscal_quarter: str
+    fiscal_quarters: list[str]
+    external_entities: list[str]
     cik: str | None
     include_chart: bool
     trace_id: str
@@ -53,6 +53,8 @@ class FinanceState(TypedDict):
     selected_branches: list[str]
     include_chart: bool
     require_hitl: bool
+    fiscal_quarters: list[str]
+    external_entities: list[str]
 
     # Concurrent branch outputs merged deterministically by branch_id
     sql_results: Annotated[dict[str, Any], merge_by_branch_id]

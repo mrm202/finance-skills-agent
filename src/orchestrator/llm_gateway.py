@@ -105,12 +105,12 @@ class ResilientLLMGateway:
             self.breaker.before_call()
         except CircuitBreakerOpenError:
             self.metrics.fast_fails_total += 1
-            if fallback_model:
+            if fallback_model and fallback_model != primary_model:
                 self.metrics.failovers_total += 1
                 self.metrics.last_failover_reason = "circuit_open_fast_fail"
                 return await invoker(fallback_model)
             raise
-
+        
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:

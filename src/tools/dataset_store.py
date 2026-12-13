@@ -51,6 +51,7 @@ class SignedDatasetStore:
         if self._db_path is not None:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self._db_path, timeout=5.0)) as conn:
+                conn.execute("PRAGMA busy_timeout = 5000;")
                 conn.execute("PRAGMA journal_mode = WAL;")
                 conn.execute("PRAGMA busy_timeout = 5000;")
                 conn.executescript(DATASET_SCHEMA)

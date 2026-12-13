@@ -80,7 +80,7 @@ def canonicalize_https_url(raw_url: str) -> tuple[str, str, str]:
 
     Returns (canonical_url, hostname, path_and_query).
     """
-    if not raw_url or any(c in raw_url for c in ("\\", "@", "\r", "\n", "\x00")):
+    if not raw_url or any(c in raw_url for c in ("\\", "@", "\r", "\n", "\t", "\x00")):
         raise SSRFSecurityError("Malformed or parser-differential URL characters rejected")
 
     parsed = urlsplit(raw_url.strip())
@@ -109,7 +109,8 @@ def canonicalize_https_url(raw_url: str) -> tuple[str, str, str]:
     path_q = parsed.path or "/"
     if parsed.query:
         path_q = f"{path_q}?{parsed.query}"
-    canonical = f"https://{hostname}{path_q}"
+    url_host = f"[{hostname}]" if ":" in hostname else hostname
+    canonical = f"https://{url_host}{path_q}"
     return canonical, hostname, path_q
 
 
@@ -154,9 +155,17 @@ def detect_and_strip_image(raw_bytes: bytes, max_bytes: int = 5 * 1024 * 1024) -
         raise SSRFSecurityError("Unsupported image magic bytes (only PNG, JPEG, WebP permitted)")
 
     with Image.open(io.BytesIO(raw_bytes)) as img:
+        if img.width * img.height > 25_000_000:
+            raise SSRFSecurityError("Image pixel dimensions exceed decompression-bomb limit")
         img.load()
-        clean = Image.new(img.mode, img.size)
-        pixels = list(img.get_flattened_data()) if hasattr(img, "get_flattened_data") else list(img.getdata())
+        target_mode = "RGB" if fmt == "JPEG" else ("RGBA" if img.mode in ("P", "PA", "LA", "RGBA") else "RGB")
+        converted = img.convert(target_mode)
+        clean = Image.new(target_mode, converted.size)
+        pixels = (
+            list(converted.get_flattened_data())
+            if hasattr(converted, "get_flattened_data")
+            else list(converted.getdata())
+        )
         clean.putdata(pixels)
         out = io.BytesIO()
         clean.save(out, format=fmt)
@@ -271,17 +280,30 @@ class SSRFSafeImageProxy:
             follow_redirects=False,
             timeout=10.0,
         ) as client:
-            resp = await client.get(
+            async with client.stream(
+                "GET",
                 pinned_url,
                 headers={"Host": hostname, "Accept": "image/png,image/jpeg,image/webp"},
                 extensions={"sni_hostname": hostname},
-            )
+            ) as resp:
+                if 300 <= resp.status_code < 400:
+                    raise SSRFSecurityError(
+                        f"HTTP redirect ({resp.status_code}) blocked by SSRF policy for {canonical_url}"
+                    )
+                if resp.status_code != 200:
+                    raise SSRFSecurityError(f"Upstream image fetch failed with HTTP {resp.status_code}")
 
-        if 300 <= resp.status_code < 400:
-            raise SSRFSecurityError(
-                f"HTTP redirect ({resp.status_code}) blocked by SSRF policy for {canonical_url}"
-            )
-        if resp.status_code != 200:
-            raise SSRFSecurityError(f"Upstream image fetch failed with HTTP {resp.status_code}")
+                content_length = resp.headers.get("content-length")
+                if content_length and content_length.isdigit() and int(content_length) > self.max_bytes:
+                    raise SSRFSecurityError(f"Image Content-Length exceeds {self.max_bytes} bytes")
 
-        return self.register_verified_bytes(resp.content, source_host=hostname, caption=caption)
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes(65536):
+                    total += len(chunk)
+                    if total > self.max_bytes:
+                        raise SSRFSecurityError(f"Image stream exceeded {self.max_bytes} bytes")
+                    chunks.append(chunk)
+                raw_bytes = b"".join(chunks)
+
+        return self.register_verified_bytes(raw_bytes, source_host=hostname, caption=caption)

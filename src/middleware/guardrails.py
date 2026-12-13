@@ -6,8 +6,8 @@ import re
 import time
 import json
 import unicodedata
+from typing import Any, Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 
 ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
@@ -30,6 +30,149 @@ SECRET_PII_PATTERNS = (
 
 FENCED_CODE_BLOCK_RE = re.compile(r"```(?:json|plotly)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
 
+CURRENCY_CLAIM_RE = re.compile(
+    r"(?<!\w)(?P<prefix>[\$₹€£])\s*(?P<num>-?\d[\d,]*(?:\.\d+)?)\s*(?P<unit>B|Bn|Billions?|M|Mn|Millions?|K|Cr|Crores?)?\b",
+    re.IGNORECASE,
+)
+PERCENT_CLAIM_RE = re.compile(
+    r"(?P<op>(?:<=|>=|<|>|below|above|under|over|threshold\s+of)\s+)?(?<!\w)(?P<num>-?\d[\d,]*(?:\.\d+)?)\s*(?P<unit>%|pp\b|bps\b)",
+    re.IGNORECASE,
+)
+MULTIPLE_CLAIM_RE = re.compile(
+    r"(?<!\w)(?P<num>-?\d[\d,]*(?:\.\d+)?)\s*(?P<unit>x\b|months?\b)",
+    re.IGNORECASE,
+)
+
+# Standard policy thresholds defined in SKILL.md (excluded when used as rule thresholds)
+POLICY_THRESHOLD_NUMS = frozenset({15.0, 40.0, 85.0, 100.0})
+
+@dataclass
+class NumericGroundingReport:
+    total_claims: int
+    grounded_claims: int
+    ungrounded_claims: list[dict[str, Any]]
+    fidelity_pct: float
+    passed: bool
+
+
+def _collect_grounded_numbers(obj: Any, sink: set[float]) -> None:
+    """Recursively harvest numeric values + display-scaled equivalents from verified tool payloads."""
+    if isinstance(obj, bool) or obj is None:
+        return
+    if isinstance(obj, (int, float)):
+        val = float(obj)
+        if not (val != val or abs(val) == float("inf")):  # skip NaN/Inf
+            sink.add(val)
+            sink.add(abs(val))
+            # Add common executive scaling factors ($K, $M, $B, ₹ Cr, ratio <-> %)
+            for factor in (1e3, 1e6, 1e7, 1e9):
+                if abs(val) >= factor * 1e-3:
+                    sink.add(val / factor)
+                    sink.add(abs(val) / factor)
+            if 0.0 < abs(val) <= 2.0:
+                sink.add(val * 100.0)
+                sink.add(abs(val) * 100.0)
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _collect_grounded_numbers(v, sink)
+    elif isinstance(obj, (list, tuple, set)):
+        for v in obj:
+            _collect_grounded_numbers(v, sink)
+
+
+def _claim_candidates(num: float, unit: str) -> list[float]:
+    u = (unit or "").lower().strip()
+    cands = [num, abs(num)]
+    scale_map = {
+        "k": 1e3,
+        "m": 1e6,
+        "mn": 1e6,
+        "million": 1e6,
+        "millions": 1e6,
+        "b": 1e9,
+        "bn": 1e9,
+        "billion": 1e9,
+        "billions": 1e9,
+        "cr": 1e7,
+        "crore": 1e7,
+        "crores": 1e7,
+    }
+    if u in scale_map:
+        cands.extend([num * scale_map[u], abs(num) * scale_map[u]])
+    if u == "%":
+        cands.extend([num / 100.0, abs(num) / 100.0])
+    if u == "bps":
+        cands.extend([num / 100.0, num / 10000.0])
+    return cands
+
+
+def _is_close_to_any(candidates: list[float], grounded: list[float]) -> bool:
+    for c in candidates:
+        for g in grounded:
+            if g == 0.0:
+                if abs(c) <= 1e-6:
+                    return True
+                continue
+            abs_tol = 0.015 if abs(g) >= 1.0 else 1e-4
+            tol = max(abs_tol, 0.005 * abs(g))
+            if abs(c - g) <= tol:
+                return True
+    return False
+
+
+def verify_numeric_grounding(
+    prose: str,
+    grounded_sources: list[Any],
+) -> NumericGroundingReport:
+    """Extract quantified financial claims from prose and verify against tool-backed values."""
+    grounded_set: set[float] = set()
+    _collect_grounded_numbers(grounded_sources, grounded_set)
+    grounded_list = sorted(grounded_set)
+
+    claims: list[tuple[str, float, str]] = []
+    # Strip inline code spans (dataset_ref_ids, accession numbers, SQL snippets) before scanning prose
+    clean_prose = re.sub(r"`[^`]+`", " ", prose)
+
+    for m in CURRENCY_CLAIM_RE.finditer(clean_prose):
+        val = float(m.group("num").replace(",", ""))
+        claims.append((m.group(0).strip(), val, m.group("unit") or ""))
+
+    for m in PERCENT_CLAIM_RE.finditer(clean_prose):
+        val = float(m.group("num").replace(",", ""))
+        if m.group("op") and abs(val) in POLICY_THRESHOLD_NUMS:
+            continue  # Skip explicit rule-threshold comparisons like "< 85%" or "> 15 pp"
+        claims.append((m.group(0).strip(), val, m.group("unit") or "%"))
+
+    for m in MULTIPLE_CLAIM_RE.finditer(clean_prose):
+        val = float(m.group("num").replace(",", ""))
+        claims.append((m.group(0).strip(), val, m.group("unit") or ""))
+
+    if not claims:
+        return NumericGroundingReport(
+            total_claims=0,
+            grounded_claims=0,
+            ungrounded_claims=[],
+            fidelity_pct=100.0,
+            passed=True,
+        )
+
+    ungrounded: list[dict[str, Any]] = []
+    matched = 0
+    for raw_text, val, unit in claims:
+        if _is_close_to_any(_claim_candidates(val, unit), grounded_list):
+            matched += 1
+        else:
+            ungrounded.append({"claim": raw_text, "parsed_value": val, "unit": unit})
+
+    fidelity = round((matched / len(claims)) * 100.0, 2)
+    return NumericGroundingReport(
+        total_claims=len(claims),
+        grounded_claims=matched,
+        ungrounded_claims=ungrounded,
+        fidelity_pct=fidelity,
+        passed=len(ungrounded) == 0,
+    )
 
 def strip_inline_plotly_json(markdown: str) -> tuple[str, int]:
     """Remove fenced Plotly/chart JSON blocks emitted inline in Markdown prose."""
@@ -58,21 +201,12 @@ class GuardrailBlockedError(PermissionError):
 
 
 @dataclass
-class PostModelAuditResult:
-    audited_markdown: str
-    stripped_external_images: list[str]
-    redactions_applied: int
-    provenance_verified: bool
-    stripped_chart_json_blocks: int = 0
-
-@dataclass
 class IngressCheckResult:
     sanitized_text: str
     blocked: bool
     reason: str | None
     latency_ms: float
     cooldown_active: bool = False
-PostModelAuditResult
 
 
 @dataclass
@@ -169,6 +303,7 @@ class PostModelAuditResult:
     redactions_applied: int
     provenance_verified: bool
     stripped_chart_json_blocks: int = 0
+    numeric_grounding: NumericGroundingReport | None = None
 
 
 def audit_draft_response(
@@ -176,8 +311,10 @@ def audit_draft_response(
     allowed_proxy_paths: set[str],
     valid_dataset_refs: set[str],
     valid_sec_accessions: set[str],
+    grounded_sources: list[Any] | None = None,
+    llm_prose_only: str | None = None,
 ) -> PostModelAuditResult:
-    """@after_model audit: strip inline Plotly JSON & unproxied images, redact PII/keys, verify provenance."""
+    """@after_model audit: strip inline Plotly/unproxied images, redact secrets, verify citations & numeric fidelity."""
     stripped_urls: list[str] = []
 
     def _replace_img(match: re.Match[str]) -> str:
@@ -198,10 +335,18 @@ def audit_draft_response(
     has_dataset_ref = any(ref in text for ref in valid_dataset_refs) if valid_dataset_refs else True
     has_sec_ref = any(acc in text for acc in valid_sec_accessions) if valid_sec_accessions else True
 
+    grounding_report: NumericGroundingReport | None = None
+    numeric_ok = True
+    if grounded_sources is not None:
+        target_prose = llm_prose_only if llm_prose_only is not None else text
+        grounding_report = verify_numeric_grounding(target_prose, grounded_sources)
+        numeric_ok = grounding_report.passed
+
     return PostModelAuditResult(
         audited_markdown=text,
         stripped_external_images=stripped_urls,
         redactions_applied=redactions,
-        provenance_verified=has_dataset_ref and has_sec_ref,
+        provenance_verified=has_dataset_ref and has_sec_ref and numeric_ok,
         stripped_chart_json_blocks=stripped_chart_blocks,
+        numeric_grounding=grounding_report,
     )

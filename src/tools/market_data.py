@@ -830,7 +830,97 @@ def _sort_key_value(val: Any) -> tuple[int, int, Any]:
 
 SUPPORTED_AGGS = frozenset({"sum", "mean", "min", "max", "median", "count"})
 
+def _matches_filter(value: Any, condition: Any) -> bool:
+    if isinstance(condition, list):
+        return any(_matches_filter(value, item) for item in condition)
+    if isinstance(condition, dict):
+        for op, target in condition.items():
+            if value is None:
+                return False
+            if op == "eq" and str(value).lower() != str(target).lower():
+                return False
+            elif op == "ne" and str(value).lower() == str(target).lower():
+                return False
+            elif op == "contains" and str(target).lower() not in str(value).lower():
+                return False
+            elif op in ("gt", "gte", "lt", "lte"):
+                try:
+                    num, tgt = float(value), float(target)
+                except (TypeError, ValueError):
+                    return False
+                if op == "gt" and not (num > tgt):
+                    return False
+                if op == "gte" and not (num >= tgt):
+                    return False
+                if op == "lt" and not (num < tgt):
+                    return False
+                if op == "lte" and not (num <= tgt):
+                    return False
+            else:
+                raise ValueError(f"Unsupported filter operator '{op}'")
+        return True
+    if value is None:
+        return condition is None
+    if isinstance(value, str) and isinstance(condition, str):
+        return value.lower() == condition.lower()
+    return value == condition
 
+
+def query_verified_dataset(
+    *,
+    store: SignedDatasetStore,
+    dataset_ref_id: str,
+    filters: dict[str, Any] | None = None,
+    columns: list[str] | None = None,
+    sort_by: str | None = None,
+    descending: bool = False,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Deterministically filter, project, and sort any SignedDatasetStore frame without exec()."""
+    stored = store.get(dataset_ref_id)
+    rows = list(stored.rows)
+    if not rows:
+        return {
+            "dataset_ref_id": dataset_ref_id,
+            "total_rows": 0,
+            "matched_rows": 0,
+            "returned_rows": 0,
+            "columns": [],
+            "rows": [],
+        }
+
+    available_cols = set(rows[0].keys())
+    for col in (filters or {}).keys():
+        if col not in available_cols:
+            raise ValueError(f"Filter column '{col}' not found in dataset columns {sorted(available_cols)}")
+    if columns:
+        missing = [c for c in columns if c not in available_cols]
+        if missing:
+            raise ValueError(f"Requested columns {missing} not found in {sorted(available_cols)}")
+    if sort_by and sort_by not in available_cols:
+        raise ValueError(f"sort_by column '{sort_by}' not found in {sorted(available_cols)}")
+
+    matched = [
+        r for r in rows
+        if all(_matches_filter(r.get(col), cond) for col, cond in (filters or {}).items())
+    ]
+
+    if sort_by:
+        matched.sort(key=lambda r: _sort_key_value(r.get(sort_by)), reverse=descending)
+
+    safe_limit = max(1, min(100, int(limit or 50)))
+    sliced = matched[:safe_limit]
+    if columns:
+        sliced = [{c: r.get(c) for c in columns} for r in sliced]
+
+    return {
+        "dataset_ref_id": dataset_ref_id,
+        "total_rows": len(rows),
+        "matched_rows": len(matched),
+        "returned_rows": len(sliced),
+        "columns": columns or list(rows[0].keys()),
+        "rows": sliced,
+    }
 def aggregate_verified_dataset(
     *,
     store: SignedDatasetStore,
@@ -885,8 +975,21 @@ def aggregate_verified_dataset(
     distinct_period_counts: set[int] = set()
 
     for key, group_rows in buckets.items():
-        rec: dict[str, Any] = {col: key[idx] for idx, col in enumerate(group_by)}
+        rec: dict[str, Any] = {col: val for col, val in zip(group_by, key)}
         rec["row_count"] = len(group_rows)
+
+        group_currencies = {str(r.get("currency")).upper() for r in group_rows if r.get("currency")}
+        if len(group_currencies) > 1 and "currency" not in group_by:
+            raise ValueError(
+                f"Cannot aggregate mixed currencies {sorted(group_currencies)} in group {key}; "
+                "include 'currency' in group_by."
+            )
+        if len(group_currencies) == 1 and "currency" not in rec:
+            rec["currency"] = next(iter(group_currencies))
+
+        group_units = {str(r.get("unit")) for r in group_rows if r.get("unit")}
+        if len(group_units) == 1 and "unit" not in rec:
+            rec["unit"] = next(iter(group_units))
 
         if has_period_col and "period" not in group_by:
             periods_in_group = sorted({str(r["period"]) for r in group_rows if r.get("period")})
@@ -932,13 +1035,15 @@ def aggregate_verified_dataset(
         )
 
     if sort_by and out_rows and sort_by in out_rows[0]:
+        non_null = [r for r in out_rows if r.get(sort_by) is not None]
+        nulls = [r for r in out_rows if r.get(sort_by) is None]
+        non_null.sort(key=lambda r: _sort_key_value(r.get(sort_by)), reverse=descending)
+        out_rows = [*non_null, *nulls]
+    elif group_by:
         out_rows.sort(
-            key=lambda r: (r.get(sort_by) is None, r.get(sort_by) if r.get(sort_by) is not None else 0),
+            key=lambda r: tuple(_sort_key_value(r.get(c)) for c in group_by),
             reverse=descending,
         )
-    elif group_by:
-        out_rows.sort(key=lambda r: tuple(str(r.get(c) or "") for c in group_by), reverse=descending)
-
     offloaded = store.put(
         out_rows,
         source_sql=f"aggregate({dataset_ref_id}, group_by={group_by}, common_periods_only={common_periods_only})",

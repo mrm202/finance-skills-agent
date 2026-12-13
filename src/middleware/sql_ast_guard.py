@@ -62,6 +62,47 @@ ALLOWED_SEMANTIC_VIEWS = frozenset(
 )
 
 
+def _validate_tables_in_scope(
+    node: exp.Expression,
+    visible_ctes: frozenset[str],
+    allowed_views: frozenset[str],
+    referenced_tables: list[str],
+) -> None:
+    """Validate table references sequentially so CTEs cannot shadow forbidden base tables."""
+    current_ctes = set(visible_ctes)
+    with_clause = node.args.get("with_")
+    if isinstance(with_clause, exp.With):
+        if with_clause.args.get("recursive"):
+            raise SQLSecurityError("Recursive CTEs are forbidden (DoS guard)")
+        for cte in with_clause.expressions:
+            _validate_tables_in_scope(cte.this, frozenset(current_ctes), allowed_views, referenced_tables)
+            alias = cte.alias_or_name
+            if alias:
+                current_ctes.add(alias.lower())
+
+    frozen_ctes = frozenset(current_ctes)
+    for key, child in node.args.items():
+        if key == "with_":
+            continue
+        children = child if isinstance(child, list) else [child]
+        for item in children:
+            if not isinstance(item, exp.Expression):
+                continue
+            if isinstance(item, exp.Table):
+                db_part = item.db.lower() if item.db else ""
+                tbl_part = item.name.lower() if item.name else ""
+                full_name = f"{db_part}.{tbl_part}" if db_part else tbl_part
+                if not db_part and tbl_part in frozen_ctes:
+                    continue
+                referenced_tables.append(full_name)
+                if full_name not in allowed_views:
+                    raise SQLSecurityError(
+                        f"Table/view '{full_name}' is not in allowlisted semantic views {sorted(allowed_views)}"
+                    )
+            else:
+                _validate_tables_in_scope(item, frozen_ctes, allowed_views, referenced_tables)
+
+
 def validate_and_normalize_sql(
     raw_sql: str,
     *,
@@ -98,27 +139,11 @@ def validate_and_normalize_sql(
             fn_name = (node.sql_name() if hasattr(node, "sql_name") else str(node.name or "")).lower()
             if isinstance(node, exp.Anonymous):
                 fn_name = str(node.this or "").lower()
-            if fn_name in FORBIDDEN_SQL_FUNCTIONS:
+            if fn_name in FORBIDDEN_SQL_FUNCTIONS or fn_name.startswith("pragma_"):
                 raise SQLSecurityError(f"Forbidden volatile/system SQL function detected: {fn_name}()")
 
-    cte_names: set[str] = set()
-    for cte in tree.find_all(exp.CTE):
-        alias = cte.alias_or_name
-        if alias:
-            cte_names.add(alias.lower())
-
     referenced_tables: list[str] = []
-    for table in tree.find_all(exp.Table):
-        db_part = table.db.lower() if table.db else ""
-        tbl_part = table.name.lower() if table.name else ""
-        full_name = f"{db_part}.{tbl_part}" if db_part else tbl_part
-        if not db_part and tbl_part in cte_names:
-            continue
-        referenced_tables.append(full_name)
-        if full_name not in allowed_views:
-            raise SQLSecurityError(
-                f"Table/view '{full_name}' is not in allowlisted semantic views {sorted(allowed_views)}"
-            )
+    _validate_tables_in_scope(tree, frozenset(), allowed_views, referenced_tables)
 
     if not referenced_tables:
         raise SQLSecurityError("Query must reference at least one allowlisted semantic view")

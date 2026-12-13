@@ -104,6 +104,8 @@ def _build_initial_state(
         "final_narrative": "",
         "audit_report": None,
         "hitl_decision": None,
+        "fiscal_quarters": [],
+        "external_entities": []
     }
 
 
@@ -183,12 +185,11 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         if not authorization or not hmac.compare_digest(authorization, expected):
             raise HTTPException(status_code=401, detail="Invalid or missing API Bearer token")
 
-    mcp_dataset_store = SignedDatasetStore(secret_key=cfg.app_secret_key, db_path=cfg.dataset_db_path)
     app.mount(
         "/api/mcp/postgres",
         create_postgres_mcp_app(
             db_path=cfg.sqlite_db_path,
-            dataset_store=mcp_dataset_store,
+            dataset_store=shared_dataset_store,
             allowed_origins=cfg.allowed_origins_set(),
         ),
     )
@@ -206,7 +207,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             tavily_api_key=cfg.tavily_api_key,
             brave_api_key=cfg.brave_api_key,
             allowed_origins=cfg.allowed_origins_set(),
-            dataset_store=mcp_dataset_store,
+            dataset_store=shared_dataset_store,
         ),
     )
 
@@ -409,8 +410,6 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             return {"allowed": True, "canonical_url": canonical, "host": host, "error": None}
         except SSRFSecurityError as exc:
             return {"allowed": False, "error": str(exc)}
-
-        sandbox_guardrails = SessionGuardrailTracker()
 
     sandbox_guardrails = SessionGuardrailTracker()
 

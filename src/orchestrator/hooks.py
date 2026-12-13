@@ -49,6 +49,7 @@ HOST_BRANCH_RBAC: dict[str, frozenset[str]] = {
             "calc_saas_kpis",
             "calc_variance_bridge",
             "build_validated_plotly_spec",
+            'query_dataset',
             "aggregate_dataset",
             "build_generic_plotly_chart",
         }
@@ -57,24 +58,41 @@ HOST_BRANCH_RBAC: dict[str, frozenset[str]] = {
 
 
 def _extract_tool_output(result: ToolMessage | Command) -> tuple[str, Any]:
-    """Return (status, full_untruncated_output) from a ToolNode result."""
+    """Return (status, full_untruncated_output) including out-of-band artifacts."""
     if isinstance(result, ToolMessage):
         status = getattr(result, "status", None) or "success"
         raw = result.content
+        parsed: Any = raw
         if isinstance(raw, str):
             try:
-                return status, json.loads(raw)
+                parsed = json.loads(raw)
             except json.JSONDecodeError:
-                return status, raw
-        return status, raw
+                parsed = raw
+        artifact = getattr(result, "artifact", None)
+        if artifact is not None:
+            return status, {"llm_receipt": parsed, "out_of_band_artifact": artifact}
+        return status, parsed
     return "success", str(result)
+PINNED_COMPUTED_TOOLS = frozenset(
+    {
+        "calc_saas_kpis",
+        "calc_variance_bridge",
+        "aggregate_dataset",
+        "query_dataset",
+        "mcp_pg_execute_readonly_sql",
+        "mcp_sec_companyfacts",
+        "mcp_market_fetch_financials",
+        "mcp_market_fetch_prices",
+    }
+)
+
 
 def compact_langchain_messages_preserving_skills(
     messages: list[AnyMessage],
     *,
     max_unpinned: int = 8,
 ) -> list[AnyMessage]:
-    """Pin active SKILL.md messages against compaction without orphaning tool-call/result pairs."""
+    """Pin active SKILL.md rules AND preserve deterministic tool outputs across compaction."""
     if len(messages) <= max_unpinned:
         return list(messages)
 
@@ -90,21 +108,45 @@ def compact_langchain_messages_preserving_skills(
         return [*pinned, *unpinned]
 
     start_idx = len(unpinned) - max_unpinned
-    # Walk backwards if the cut lands on a ToolMessage so we include its parent AIMessage(tool_calls)
     while start_idx > 0 and isinstance(unpinned[start_idx], ToolMessage):
         start_idx -= 1
 
+    if start_idx == 0:
+        return [*pinned, *unpinned]
+
+    dropped = unpinned[:start_idx]
     kept_tail = unpinned[start_idx:]
-    dropped_count = start_idx
-    if dropped_count == 0:
-        return [*pinned, *kept_tail]
+
+    # Preserve exact deterministic outputs from dropped turns inside a pinned summary block
+    preserved_artifacts: list[str] = []
+    for msg in dropped:
+        if (
+            isinstance(msg, ToolMessage)
+            and msg.name in PINNED_COMPUTED_TOOLS
+            and getattr(msg, "status", None) != "error"
+        ):
+            raw = str(msg.content)
+            try:
+                parsed = json.loads(raw)
+                # Keep full numeric payload, capping huge row arrays to top 20
+                if isinstance(parsed, dict) and isinstance(parsed.get("rows"), list) and len(parsed["rows"]) > 20:
+                    parsed = {**parsed, "rows": parsed["rows"][:20], "_rows_truncated_from": len(parsed["rows"])}
+                compact_json = json.dumps(parsed, separators=(",", ":"))
+            except json.JSONDecodeError:
+                compact_json = raw[:1200]
+            preserved_artifacts.append(f"- {msg.name}: {compact_json}")
+
+    summary_parts = [
+        f"[Compacted {len(dropped)} earlier messages; {len(pinned)} active skill messages pinned]"
+    ]
+    if preserved_artifacts:
+        summary_parts.append("PINNED_VERIFIED_TOOL_ARTIFACTS (exact figures — do not approximate):\n" + "\n".join(preserved_artifacts))
 
     marker = SystemMessage(
-        content=f"[Compacted {dropped_count} earlier messages; {len(pinned)} active skill messages pinned]",
-        additional_kwargs={"compaction_marker": True},
+        content="\n".join(summary_parts),
+        additional_kwargs={"compaction_marker": True, "pinned_artifacts": bool(preserved_artifacts)},
     )
     return [*pinned, marker, *kept_tail]
-
 
 def make_awrap_tool_call(
     *,
@@ -298,3 +340,4 @@ def make_awrap_tool_call(
         return result
 
     return awrap_tool_call
+

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hmac
 from typing import Any, Awaitable, Callable
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
@@ -63,7 +64,7 @@ def build_stateless_mcp_app(
 
         if required_bearer_token:
             expected = f"Bearer {required_bearer_token}"
-            if authorization != expected:
+            if not authorization or not hmac.compare_digest(authorization, expected):
                 raise HTTPException(status_code=401, detail="Missing or invalid Bearer token")
 
         if mcp_protocol_version and mcp_protocol_version != MCP_PROTOCOL_VERSION:

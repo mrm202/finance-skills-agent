@@ -7,6 +7,7 @@ import io
 import json
 import re
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypedDict
 
@@ -21,8 +22,14 @@ from src.mcp_servers.postgres_views_server import PostgresViewsMCPService
 from src.mcp_servers.sec_edgar_server import SECEdgarMCPService, extract_quarterly_and_q4_revenues
 from src.mcp_servers.web_search_server import WebSearchMCPService
 from src.middleware.audit_ledger import OTelSkillSpanAttributes
-from src.middleware.guardrails import audit_draft_response, spotlight_untrusted_text, strip_inline_plotly_json
+from src.middleware.guardrails import audit_draft_response, spotlight_untrusted_text, strip_inline_plotly_json, verify_numeric_grounding
+
 from src.middleware.skill_loader import RoleScopedSkillRegistry
+from src.middleware.skill_loader import (
+    RoleScopedSkillRegistry,
+    SkillSecurityError,
+    verify_skill_manifest,
+)
 from src.orchestrator.chat_models import (
     DeterministicFinanceChatModel,
     OpenAICompatibleChatModel,
@@ -40,11 +47,12 @@ from src.tools.market_data import aggregate_verified_dataset, build_generic_plot
 from src.tools.plotly_builder import ChartSpecRequest, build_validated_plotly_spec
 from src.tools.saas_kpis import SaaSKPIInput, calc_saas_kpis
 from src.tools.ssrf_image_proxy import SSRFSafeImageProxy
-from src.middleware.skill_loader import (
-    RoleScopedSkillRegistry,
-    SkillSecurityError,
-    verify_skill_manifest,
+from src.tools.market_data import (
+    aggregate_verified_dataset,
+    build_generic_plotly_spec,
+    query_verified_dataset,
 )
+
 
 
 SPOTLIGHT_OPEN_RE = re.compile(r"^<<<UNTRUSTED_EXTERNAL_DATA[^>]*>>>\s*", re.MULTILINE)
@@ -255,6 +263,8 @@ class SQLBranchState(TypedDict):
     branch_id: str
     query: str
     fiscal_quarter: str
+    fiscal_quarters: list[str]
+    external_entities: list[str]
     cik: str | None
     include_chart: bool
     trace_id: str
@@ -278,6 +288,8 @@ class WebBranchState(TypedDict):
     branch_id: str
     query: str
     fiscal_quarter: str
+    fiscal_quarters: list[str]
+    external_entities: list[str]
     cik: str | None
     include_chart: bool
     trace_id: str
@@ -375,9 +387,26 @@ def build_sql_analyst_subgraph(
     def sql_policy(messages: list[BaseMessage]) -> AIMessage:
         done = executed_tool_names(messages)
         fq = "2026-Q3"
+        quarters = [fq]
         for m in messages:
-            if isinstance(m, SystemMessage) and "FISCAL_QUARTER=" in str(m.content):
-                fq = str(m.content).split("FISCAL_QUARTER=", 1)[1].splitlines()[0].strip()
+            if isinstance(m, SystemMessage):
+                text = str(m.content)
+                if "FISCAL_QUARTER=" in text:
+                    fq = text.split("FISCAL_QUARTER=", 1)[1].splitlines()[0].strip()
+                if "TARGET_QUARTERS=" in text:
+                    raw_q = text.split("TARGET_QUARTERS=", 1)[1].splitlines()[0].strip()
+                    try:
+                        parsed_q = json.loads(raw_q)
+                        if isinstance(parsed_q, list) and parsed_q:
+                            quarters = [str(q) for q in parsed_q]
+                    except json.JSONDecodeError:
+                        quarters = [fq]
+
+        q_clause = (
+            f"fiscal_quarter = '{quarters[0]}'"
+            if len(quarters) == 1
+            else "fiscal_quarter IN (" + ", ".join(f"'{q}'" for q in quarters) + ")"
+        )
 
         if "activate_skill" not in done:
             return AIMessage(
@@ -390,7 +419,7 @@ def build_sql_analyst_subgraph(
                 "SELECT customer_id, segment, fiscal_quarter, starting_arr, new_arr, "
                 "expansion_arr, contraction_arr, churned_arr, ending_arr, ending_mrr, "
                 "one_time_services_fee FROM sem_finance_v_mrr_movements "
-                f"WHERE fiscal_quarter = '{fq}'"
+                f"WHERE {q_clause}"
             )
             return AIMessage(
                 content="",
@@ -401,7 +430,7 @@ def build_sql_analyst_subgraph(
                 "SELECT fiscal_quarter, revenue_stream, gaap_recognized_revenue, cogs, "
                 "sm_spend, net_cash_burn, ebitda, free_cash_flow "
                 "FROM sem_finance_v_asc606_recognized_revenue "
-                f"WHERE fiscal_quarter = '{fq}'"
+                f"WHERE {q_clause}"
             )
             return AIMessage(
                 content="",
@@ -422,14 +451,21 @@ def build_sql_analyst_subgraph(
 
     async def enter_node(state: SQLBranchState) -> dict[str, Any]:
         tier1 = registry.get_tier1_index("sql_analyst")
+        quarters = state.get("fiscal_quarters") or [state["fiscal_quarter"]]
         sys_msg = SystemMessage(
             content=(
-                "You are Branch 1 (Text2SQL Analyst). Execute these exact steps in order:\n"
+                "You are Branch 1 (Text2SQL Analyst). Execute these steps:\n"
                 "1. Call activate_skill(skill_name='saas-gaap-sql-analytics').\n"
-                "2. Call mcp_pg_execute_readonly_sql with: SELECT customer_id, segment, fiscal_quarter, starting_arr, new_arr, expansion_arr, contraction_arr, churned_arr, ending_arr, ending_mrr, one_time_services_fee FROM sem_finance_v_mrr_movements WHERE fiscal_quarter = '" + state["fiscal_quarter"] + "'\n"
-                "3. Call mcp_pg_execute_readonly_sql with: SELECT fiscal_quarter, revenue_stream, gaap_recognized_revenue, cogs, sm_spend, net_cash_burn, ebitda, free_cash_flow FROM sem_finance_v_asc606_recognized_revenue WHERE fiscal_quarter = '" + state["fiscal_quarter"] + "'\n"
-                "4. Once both SQL calls succeed, reply briefly that SQL retrieval is complete.\n"
-                f"FISCAL_QUARTER={state['fiscal_quarter']}\nTier1Skills={json.dumps(tier1)}"
+                "2. Call mcp_pg_list_views() to verify available semantic views and columns.\n"
+                "3. Write read-only SELECT queries tailored to the user's question:\n"
+                "   - If comparing multiple quarters or trends (e.g., Q2 vs Q3, QoQ, all quarters), query across those fiscal_quarters (using IN (...) or no quarter filter) with ORDER BY fiscal_quarter.\n"
+                "   - If asking for segment drilldowns (Enterprise vs Mid-Market), include segment in SELECT/GROUP BY.\n"
+                "   - Whenever internal ARR/NRR/GRR/GAAP KPIs are needed, query BOTH sem_finance_v_mrr_movements and sem_finance_v_asc606_recognized_revenue for the requested quarter(s).\n"
+                "   - If a requested quarter returns 0 rows, DO NOT silently substitute another quarter — report the 0-row gap honestly.\n"
+                "4. Once all needed SQL queries succeed, briefly summarize the datasets retrieved.\n"
+                f"FISCAL_QUARTER={state['fiscal_quarter']}\n"
+                f"TARGET_QUARTERS={json.dumps(quarters)}\n"
+                f"Tier1Skills={json.dumps(tier1)}"
             ),
             additional_kwargs={"pinned_skill": True},
         )
@@ -461,65 +497,78 @@ def build_sql_analyst_subgraph(
         skill_ctx = extract_tool_payload(msgs, "activate_skill") or {}
         sql_payloads = extract_all_tool_payloads(msgs, "mcp_pg_execute_readonly_sql")
         fq = state["fiscal_quarter"]
+        quarters = state.get("fiscal_quarters") or [fq]
 
+        datasets: list[dict[str, Any]] = []
         mrr_data: dict[str, Any] = {}
         gaap_data: dict[str, Any] = {}
-        for payload in sql_payloads:
+
+        for idx, payload in enumerate(sql_payloads):
             sql_lower = str(payload.get("validated_sql") or "").lower()
             cols = set(payload.get("columns") or [])
-            if not mrr_data and ("mrr_movements" in sql_lower or "starting_arr" in cols):
-                mrr_data = payload
-            elif not gaap_data and ("asc606" in sql_lower or "gaap_recognized_revenue" in cols):
-                gaap_data = payload
+            if "mrr_movements" in sql_lower or "starting_arr" in cols:
+                view_type = "mrr"
+                if not mrr_data:
+                    mrr_data = payload
+            elif "asc606" in sql_lower or "gaap_recognized_revenue" in cols:
+                view_type = "gaap"
+                if not gaap_data:
+                    gaap_data = payload
+            else:
+                view_type = "custom"
 
-        async def _fallback_fetch(label: str, sql: str) -> dict[str, Any]:
-            emit_trace_log(
-                "sql_branch:fallback",
-                f"Auto-fetching companion {label} semantic view for {fq}",
-                level="warn",
-                details={"sql": sql},
+            datasets.append(
+                {
+                    "index": idx,
+                    "view_type": view_type,
+                    "dataset_ref_id": payload.get("dataset_ref_id"),
+                    "validated_sql": payload.get("validated_sql"),
+                    "row_count": payload.get("row_count", 0),
+                    "columns": payload.get("columns") or [],
+                    "empty_result": payload.get("row_count", 0) == 0,
+                }
             )
+
+        # Only auto-fetch companion view if the agent skipped that view entirely (NOT if it returned 0 rows)
+        q_clause = (
+            f"fiscal_quarter = '{quarters[0]}'"
+            if len(quarters) == 1
+            else "fiscal_quarter IN (" + ", ".join(f"'{q}'" for q in quarters) + ")"
+        )
+
+        async def _fallback_fetch(label: str, view_type: str, sql: str) -> dict[str, Any]:
+            emit_trace_log("sql_branch:fallback", f"Auto-fetching companion {label} view", level="warn", details={"sql": sql})
             res = await postgres_mcp.dispatch("mcp_pg_execute_readonly_sql", {"sql": sql})
             if res.isError or not res.structuredContent:
                 return {}
             data = res.structuredContent
-            emit_custom_event(
-                "sql_executed",
+            datasets.append(
                 {
+                    "index": len(datasets),
+                    "view_type": view_type,
                     "dataset_ref_id": data.get("dataset_ref_id"),
-                    "sql": data.get("validated_sql"),
+                    "validated_sql": data.get("validated_sql"),
                     "row_count": data.get("row_count", 0),
                     "columns": data.get("columns") or [],
-                    "preview_rows": data.get("preview_rows") or [],
-                    "fallback": True,
-                },
+                    "empty_result": data.get("row_count", 0) == 0,
+                }
             )
             return data
 
         if not mrr_data:
             mrr_data = await _fallback_fetch(
                 "MRR movements",
-                (
-                    "SELECT customer_id, segment, fiscal_quarter, starting_arr, new_arr, "
-                    "expansion_arr, contraction_arr, churned_arr, ending_arr, ending_mrr, "
-                    "one_time_services_fee FROM sem_finance_v_mrr_movements "
-                    f"WHERE fiscal_quarter = '{fq}'"
-                ),
+                "mrr",
+                f"SELECT customer_id, segment, fiscal_quarter, starting_arr, new_arr, expansion_arr, contraction_arr, churned_arr, ending_arr, ending_mrr, one_time_services_fee FROM sem_finance_v_mrr_movements WHERE {q_clause} ORDER BY fiscal_quarter, customer_id",
             )
         if not gaap_data:
             gaap_data = await _fallback_fetch(
                 "ASC 606 GAAP revenue",
-                (
-                    "SELECT fiscal_quarter, revenue_stream, gaap_recognized_revenue, cogs, "
-                    "sm_spend, net_cash_burn, ebitda, free_cash_flow "
-                    "FROM sem_finance_v_asc606_recognized_revenue "
-                    f"WHERE fiscal_quarter = '{fq}'"
-                ),
+                "gaap",
+                f"SELECT fiscal_quarter, revenue_stream, gaap_recognized_revenue, cogs, sm_spend, net_cash_burn, ebitda, free_cash_flow FROM sem_finance_v_asc606_recognized_revenue WHERE {q_clause} ORDER BY fiscal_quarter, revenue_stream",
             )
 
-        dataset_refs = [
-            ref for ref in (mrr_data.get("dataset_ref_id"), gaap_data.get("dataset_ref_id")) if ref
-        ]
+        dataset_refs = [d["dataset_ref_id"] for d in datasets if d.get("dataset_ref_id")]
         if not dataset_refs:
             raise RuntimeError("SQL branch returned no verified semantic-view datasets")
 
@@ -527,12 +576,15 @@ def build_sql_analyst_subgraph(
             "sql_results": {
                 "sql_branch": {
                     "fiscal_quarter": fq,
+                    "fiscal_quarters": quarters,
+                    "datasets": datasets,
                     "mrr_dataset_ref_id": mrr_data.get("dataset_ref_id"),
                     "gaap_dataset_ref_id": gaap_data.get("dataset_ref_id"),
                     "mrr_validated_sql": mrr_data.get("validated_sql"),
                     "gaap_validated_sql": gaap_data.get("validated_sql"),
                     "mrr_row_count": mrr_data.get("row_count", 0),
                     "gaap_row_count": gaap_data.get("row_count", 0),
+                    "has_data": any(d["row_count"] > 0 for d in datasets),
                 }
             },
             "dataset_refs": dataset_refs,
@@ -1060,6 +1112,7 @@ class SynthesizerInput(TypedDict):
 class SynthesizerState(SynthesizerInput):
     messages: Annotated[list[AnyMessage], add_messages]
     effective_tools: list[str]
+    audit_retries: int  # <-- ADD THIS
     kpi_summary: dict[str, Any] | None
     chart_spec: dict[str, Any] | None
     chart_specs: list[dict[str, Any]]
@@ -1120,11 +1173,37 @@ def build_synthesizer_subgraph(
         ref = _safe_read_reference(registry, skill_name, "synthesizer", rel_path)
         return json.dumps(ref)
 
+    def _filter_single_quarter(
+        rows: list[dict[str, Any]],
+        fiscal_quarter: str | None,
+        label: str,
+    ) -> list[dict[str, Any]]:
+        if not rows:
+            raise ValueError(f"{label} dataset contains 0 rows")
+        quarters_present = sorted({str(r["fiscal_quarter"]) for r in rows if r.get("fiscal_quarter")})
+        if fiscal_quarter:
+            filtered = [r for r in rows if str(r.get("fiscal_quarter")) == fiscal_quarter]
+            if not filtered:
+                raise ValueError(
+                    f"No rows for fiscal_quarter='{fiscal_quarter}' in {label} (available: {quarters_present})"
+                )
+            return filtered
+        if len(quarters_present) > 1:
+            raise ValueError(
+                f"{label} dataset spans multiple quarters {quarters_present}. "
+                "Pass fiscal_quarter to avoid double-counting ARR/MRR balances."
+            )
+        return rows
+
     @tool
-    async def calc_saas_kpis_from_refs(mrr_dataset_ref_id: str, gaap_dataset_ref_id: str) -> str:
-        """Compute audited SaaS & GAAP KPIs deterministically from verified SQL dataset_ref_id frames."""
-        mrr_rows = dataset_store.get(mrr_dataset_ref_id).rows
-        gaap_rows = dataset_store.get(gaap_dataset_ref_id).rows
+    async def calc_saas_kpis_from_refs(
+        mrr_dataset_ref_id: str,
+        gaap_dataset_ref_id: str,
+        fiscal_quarter: str | None = None,
+    ) -> str:
+        """Compute audited SaaS & GAAP KPIs deterministically from verified single-quarter SQL dataset_ref_id frames."""
+        mrr_rows = _filter_single_quarter(dataset_store.get(mrr_dataset_ref_id).rows, fiscal_quarter, "MRR")
+        gaap_rows = _filter_single_quarter(dataset_store.get(gaap_dataset_ref_id).rows, fiscal_quarter, "GAAP")
 
         starting_arr = sum(float(r["starting_arr"]) for r in mrr_rows)
         new_arr = sum(float(r["new_arr"]) for r in mrr_rows)
@@ -1178,17 +1257,11 @@ def build_synthesizer_subgraph(
             },
         )
         return json.dumps(out_payload)
-    
-    @tool
-    async def read_skill_reference(skill_name: str, rel_path: str) -> str:
-        """Read a one-level-deep Tier-3 reference or asset file for a synthesizer skill."""
-        ref = registry.read_tier3_reference(skill_name, "synthesizer", rel_path)
-        return json.dumps(ref)
 
     @tool
-    async def calc_variance_bridge(mrr_dataset_ref_id: str) -> str:
+    async def calc_variance_bridge(mrr_dataset_ref_id: str, fiscal_quarter: str | None = None) -> str:
         """Deterministically decompose Starting -> Ending ARR bridge and segment variances from a verified MRR dataset."""
-        rows = dataset_store.get(mrr_dataset_ref_id).rows
+        rows = _filter_single_quarter(dataset_store.get(mrr_dataset_ref_id).rows, fiscal_quarter, "MRR")
         starting_arr = round(sum(float(r.get("starting_arr", 0.0)) for r in rows), 2)
         new_arr = round(sum(float(r.get("new_arr", 0.0)) for r in rows), 2)
         expansion_arr = round(sum(float(r.get("expansion_arr", 0.0)) for r in rows), 2)
@@ -1228,6 +1301,46 @@ def build_synthesizer_subgraph(
         }
         emit_custom_event("variance_bridge_computed", payload)
         return json.dumps(payload)
+
+    @tool
+    async def query_dataset(
+        dataset_ref_id: str,
+        filters: dict[str, Any] | None = None,
+        columns: list[str] | None = None,
+        sort_by: str | None = None,
+        descending: bool = False,
+        limit: int = 50,
+    ) -> str:
+        """Filter, project, and sort any verified dataset_ref_id in host Python without truncation.
+
+        Example filters:
+        - {"symbol": "TCS.NS"}
+        - {"period": ["2026-Q1", "2026-Q2"]}
+        - {"net_income": {"gt": 1000}}
+        Supported operators: eq, ne, contains, gt, gte, lt, lte.
+        """
+        out = query_verified_dataset(
+            store=dataset_store,
+            dataset_ref_id=dataset_ref_id,
+            filters=filters,
+            columns=columns,
+            sort_by=sort_by,
+            descending=descending,
+            limit=limit,
+        )
+        emit_custom_event(
+            "dataset_queried",
+            {
+                "dataset_ref_id": dataset_ref_id,
+                "filters": filters or {},
+                "total_rows": out["total_rows"],
+                "matched_rows": out["matched_rows"],
+                "returned_rows": out["returned_rows"],
+                "columns": out["columns"],
+                "preview_rows": out["rows"][:10],
+            },
+        )
+        return json.dumps(out)
 
 
     @tool
@@ -1343,6 +1456,7 @@ def build_synthesizer_subgraph(
         calc_variance_bridge,
         build_validated_plotly_spec_tool,
         aggregate_dataset,
+        query_dataset,
         build_generic_plotly_chart,
     ]
 
@@ -1408,6 +1522,70 @@ def build_synthesizer_subgraph(
     else:
         model = DeterministicFinanceChatModel(branch_role="synthesizer", policy_fn=synth_policy).bind_tools(tools)
 
+    def _collect_state_grounding_payloads(state: SynthesizerState) -> list[Any]:
+        msgs = state["messages"]
+        payloads: list[Any] = []
+        kpi = extract_tool_payload(msgs, "calc_saas_kpis")
+        if kpi:
+            payloads.append(kpi)
+        payloads.extend(extract_all_tool_payloads(msgs, "calc_variance_bridge"))
+        payloads.extend(extract_all_tool_payloads(msgs, "aggregate_dataset"))
+        payloads.extend(extract_all_tool_payloads(msgs, "query_dataset"))
+        web_info = (state.get("web_findings") or {}).get("web_branch") or {}
+        if web_info.get("quarters"):
+            payloads.append(web_info["quarters"])
+        if web_info.get("market_datasets"):
+            payloads.append(web_info["market_datasets"])
+        for ref in state.get("dataset_refs") or []:
+            try:
+                payloads.append(dataset_store.get(ref).rows)
+            except Exception:
+                pass
+        return payloads
+
+    async def verify_grounding_node(state: SynthesizerState) -> dict[str, Any]:
+        # Offline deterministic mode does not generate freeform prose
+        if not llm_api_key:
+            return {}
+        # Hard cap: never retry more than once
+        if state.get("audit_retries", 0) >= 1:
+            return {}
+
+        last_msg = state["messages"][-1] if state["messages"] else None
+        prose = str(last_msg.content).strip() if isinstance(last_msg, AIMessage) else ""
+        prose, _ = strip_inline_plotly_json(prose)
+        if not prose or prose == "Executive synthesis tools completed.":
+            return {}
+
+        sources = _collect_state_grounding_payloads(state)
+        report = verify_numeric_grounding(prose, sources)
+        if report.passed:
+            return {}
+
+        bad_claims = ", ".join(c["claim"] for c in report.ungrounded_claims[:6])
+        emit_trace_log(
+            "synthesize:grounding_retry",
+            f"Retrying narrative: {len(report.ungrounded_claims)} ungrounded claim(s): {bad_claims}",
+            level="warn",
+            details={"ungrounded_claims": report.ungrounded_claims},
+        )
+        correction = HumanMessage(
+            content=(
+                f"GROUNDING AUDIT FAILED: These numeric claims were not found in verified tool outputs: {bad_claims}. "
+                "Rewrite your executive analysis using ONLY exact numbers from tool outputs, or state when a figure "
+                "is unavailable. Do not re-run charts unless a metric is missing."
+            )
+        )
+        return {
+            "messages": [correction],
+            "audit_retries": state.get("audit_retries", 0) + 1,
+        }
+
+    def route_after_verify(state: SynthesizerState) -> Literal["agent", "finalize"]:
+        last = state["messages"][-1] if state["messages"] else None
+        if isinstance(last, HumanMessage) and "GROUNDING AUDIT FAILED" in str(last.content):
+            return "agent"
+        return "finalize"
     async def enter_node(state: SynthesizerState) -> dict[str, Any]:
         sql_info = (state.get("sql_results") or {}).get("sql_branch")
         web_info = (state.get("web_findings") or {}).get("web_branch") or {}
@@ -1431,9 +1609,18 @@ def build_synthesizer_subgraph(
                 if ref_id:
                     try:
                         all_rows = dataset_store.get(ref_id).rows
-                        entry["rows"] = all_rows[:10]
+                        latest_by_entity: dict[str, dict[str, Any]] = {}
+                        for r in sorted(all_rows, key=lambda x: str(x.get("period") or "")):
+                            ent_key = str(r.get("symbol") or r.get("company") or "unknown")
+                            latest_by_entity[ent_key] = r
+                        entry["latest_by_entity"] = list(latest_by_entity.values())
+                        entry["coverage_note"] = (
+                            f"Latest snapshot for all {len(latest_by_entity)} entities "
+                            f"({len(all_rows)} total rows in '{ref_id}'). Call query_dataset "
+                            f"to inspect specific companies/periods or aggregate_dataset for totals."
+                        )
                     except Exception:
-                        entry["rows"] = ds.get("preview_rows") or []
+                        entry["latest_by_entity"] = ds.get("preview_rows") or []
             elif ds.get("dataset_kind") == "price_history":
                 entry["summaries"] = ds.get("summaries")
             market_datasets_ctx.append(entry)
@@ -1480,6 +1667,9 @@ def build_synthesizer_subgraph(
             "  * Combined totals over periods: Turn A — call aggregate_dataset(dataset_ref_id, group_by=['period'], metrics={'revenue': 'sum', 'net_income': 'sum'}). Turn B (after receiving <agg_ref>) — call build_generic_plotly_chart(dataset_ref_id=<agg_ref>, chart_type='bar_line_combo', x_col='period', y_col='<metric>_sum', title=...).\n"
             "  * Multi-company quarterly trends (raw dataset OK because series_col disambiguates rows): chart_type='line' or 'grouped_bar', x_col='period', y_col='revenue'|'net_income'|'total_debt', series_col='company'.\n"
             "  * Price trends: chart_type='area' (single stock) or 'line' with series_col='symbol' (multiple stocks, y_col='indexed_return_pct' or 'close'), x_col='date'.\n"
+            "- `latest_by_entity` only shows each company's latest period. Before citing historical quarters "
+            "or building multi-quarter tables, call query_dataset(dataset_ref_id=..., filters=..., sort_by=...) "
+            "or aggregate_dataset(...) so every number comes from full verified rows.\n"
         )
 
         if sql_info and market_datasets_ctx:
@@ -1521,7 +1711,7 @@ def build_synthesizer_subgraph(
             content=f"{instructions}\nTier1Skills={json.dumps(tier1)}\nSYNTH_CTX={json.dumps(ctx_payload)}",
             additional_kwargs={"pinned_skill": True},
         )
-        return {"messages": [sys_msg, HumanMessage(content=state["query"])], "effective_tools": []}
+        return {"messages": [sys_msg, HumanMessage(content=state["query"])], "effective_tools": [], "audit_retries": 0}
 
     async def agent_node(state: SynthesizerState) -> dict[str, Any]:
         compacted = compact_langchain_messages_preserving_skills(state["messages"])
@@ -1569,7 +1759,12 @@ def build_synthesizer_subgraph(
         sections: list[str] = [heading]
 
         # 1. Internal SaaS & GAAP KPIs
-        if kpi_summary and sql_info:
+        if sql_info and not sql_info.get("has_data", True):
+            sections.append(
+                f"- **Data Gap Notice:** No internal warehouse rows were found for `{state['fiscal_quarter']}`. "
+                "Metrics and charts were omitted rather than fabricated."
+            )
+        elif kpi_summary and sql_info:
             gaap_rev = float(kpi_summary.get("gaap_recognized_revenue", 0.0))
             kpi_lines = [
                 f"- **Internal Non-GAAP Ending ARR:** ${kpi_summary['ending_arr_bridge']:,.2f} "
@@ -1610,10 +1805,12 @@ def build_synthesizer_subgraph(
             sections.append(f"![{img_info.get('caption', 'Verified financial visual')}]({img_info['proxy_url']})")
 
         # 4. Top-level LLM Executive Report
+        llm_prose = ""
         last_msg = msgs[-1] if msgs else None
         if isinstance(last_msg, AIMessage) and not last_msg.tool_calls and str(last_msg.content).strip():
             prose, _ = strip_inline_plotly_json(str(last_msg.content).strip())
             if prose and prose != "Executive synthesis tools completed.":
+                llm_prose = prose
                 if prose.startswith("#"):
                     sections.append(prose)
                 else:
@@ -1653,11 +1850,19 @@ def build_synthesizer_subgraph(
             allowed_proxy_paths=set(state.get("allowed_proxy_paths") or []),
             valid_dataset_refs=set(all_dataset_refs),
             valid_sec_accessions=set(state.get("sec_accessions") or []),
+            grounded_sources=_collect_state_grounding_payloads(state),
+            llm_prose_only=llm_prose,
         )
-        audit_summary = {
-            "provenance_verified": audit.provenance_verified,
+        grounding_dict = asdict(audit.numeric_grounding) if audit.numeric_grounding is not None else None
+        audit_report = {
             "stripped_external_images": audit.stripped_external_images,
+            "stripped_chart_json_blocks": audit.stripped_chart_json_blocks,
             "redactions_applied": audit.redactions_applied,
+            "provenance_verified": audit.provenance_verified,
+            "numeric_grounding": grounding_dict,
+        }
+        audit_summary = {
+            **audit_report,
             "dataset_refs": all_dataset_refs,
             "sec_accessions": state.get("sec_accessions") or [],
             "chart_count": len(chart_specs),
@@ -1676,22 +1881,22 @@ def build_synthesizer_subgraph(
             "dataset_refs": all_dataset_refs,
             "draft_narrative": draft,
             "final_narrative": audit.audited_markdown,
-            "audit_report": {
-                "stripped_external_images": audit.stripped_external_images,
-                "redactions_applied": audit.redactions_applied,
-                "provenance_verified": audit.provenance_verified,
-            },
+            "audit_report": audit_report,
         }
 
     sg = StateGraph(SynthesizerState, input_schema=SynthesizerInput, output_schema=SynthesizerOutput)
     sg.add_node("enter", enter_node)
     sg.add_node("agent", agent_node)
     sg.add_node("tools", tool_node)
+    sg.add_node("verify_grounding", verify_grounding_node)  # <-- ADD NODE
     sg.add_node("finalize", finalize_node)
 
     sg.add_edge(START, "enter")
     sg.add_edge("enter", "agent")
-    sg.add_conditional_edges("agent", tools_condition, {"tools": "tools", END: "finalize"})
+    # CHANGED: END now routes to verify_grounding instead of finalize
+    sg.add_conditional_edges("agent", tools_condition, {"tools": "tools", END: "verify_grounding"})
     sg.add_edge("tools", "agent")
+    # ADDED: loop back to agent once on failure, or proceed to finalize
+    sg.add_conditional_edges("verify_grounding", route_after_verify, {"agent": "agent", "finalize": "finalize"})
     sg.add_edge("finalize", END)
     return sg.compile()

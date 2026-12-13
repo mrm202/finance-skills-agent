@@ -15,7 +15,7 @@ from src.middleware.audit_ledger import AppendOnlyAuditLedger
 from src.middleware.skill_loader import RoleScopedSkillRegistry
 from src.orchestrator.hooks import HOST_BRANCH_RBAC
 from src.orchestrator.llm_gateway import ResilientLLMGateway
-from src.orchestrator.router import route_finance_query
+from src.orchestrator.router import aroute_finance_query
 from src.orchestrator.state import BranchTaskInput, FinanceState
 from src.orchestrator.subgraphs import (
     build_sql_analyst_subgraph,
@@ -116,14 +116,25 @@ class FinanceOrchestratorRuntime:
         )
 
         async def route_node(state: FinanceState) -> dict[str, Any]:
-            plan = route_finance_query(state["query"], require_hitl=state.get("require_hitl", False))
+            plan = await aroute_finance_query(
+                state["query"],
+                require_hitl=state.get("require_hitl", False),
+                llm_api_key=self.llm_api_key,
+                llm_base_url=self.llm_base_url,
+                llm_model=self.llm_model,
+                llm_fallback_model=self.llm_fallback_model,
+                gateway=self.gateway,
+            )
             include_chart = plan.include_chart or state.get("include_chart", False)
             plan_payload = {
                 "selected_branches": plan.selected_branches,
                 "fiscal_quarter": plan.fiscal_quarter,
+                "fiscal_quarters": plan.fiscal_quarters,
+                "external_entities": plan.external_entities,
                 "cik": plan.cik,
                 "include_chart": include_chart,
                 "require_hitl": plan.require_hitl,
+                "router_mode": plan.router_mode,
             }
             emit_custom_event("route_planned", plan_payload)
             emit_trace_log(
@@ -135,6 +146,8 @@ class FinanceOrchestratorRuntime:
             return {
                 "selected_branches": plan.selected_branches,
                 "fiscal_quarter": plan.fiscal_quarter,
+                "fiscal_quarters": plan.fiscal_quarters,
+                "external_entities": plan.external_entities,
                 "cik": plan.cik,
                 "include_chart": include_chart,
                 "require_hitl": plan.require_hitl,
@@ -148,6 +161,8 @@ class FinanceOrchestratorRuntime:
                     "branch_id": branch,
                     "query": state["query"],
                     "fiscal_quarter": state["fiscal_quarter"],
+                    "fiscal_quarters": state.get("fiscal_quarters") or [state["fiscal_quarter"]],
+                    "external_entities": state.get("external_entities") or [],
                     "cik": state.get("cik"),
                     "include_chart": state.get("include_chart", False),
                     "trace_id": state["trace_id"],
