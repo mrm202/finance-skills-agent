@@ -1,119 +1,193 @@
 import os
 from pathlib import Path
 
-def write_python_files_to_text(directory: str, output_file: str) -> None:
-    """
-    Write Python file names and content to a single output file.
-    
-    Args:
-        directory (str): Source directory path
-        output_file (str): Output file path
-    """
-    INCLUDE_EXTENSIONS = {
-        '.py',
-        # '.txt', '.md', '.rst', '.ini', '.toml', '.yaml', '.yml', 
-        # '.json', '.csv', '.xlsx'
-    }
-    
-    EXCLUDE_PATTERNS = {
-        'venv', 'env', 'ENV', '.git', '__pycache__', '.pytest_cache', 
-        'dist', 'build', '.DS_Store', 'coverage', '.coverage', 
-        '.mypy_cache', '.tox', '.nox', '.DS_Store'
-    }
-    
-    EXCLUDE_SPECIFIC = {
-    'requirements.txt',
-    'pyproject.toml'
+# Exact directory names to skip (never descended into)
+EXCLUDE_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "env",
+    "ENV",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    "dist",
+    # "build",
+    "coverage",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".vercel",
+    "node_modules",
+    ".idea",
+    ".vscode",
+    "myfiles",
 }
 
-    
-    output_path = Path(output_file)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    if output_path.exists():
-        output_path.unlink()
-    
-    with output_path.open('w', encoding='utf-8') as outfile:
-        outfile.write("# Python Project Structure\n\n")
-        
-        for file_path in Path(directory).rglob('*'):
-            if file_path.is_dir():
-                continue
-                
-            if any(pattern in str(file_path) for pattern in EXCLUDE_PATTERNS):
-                continue
-            if any(Path(file_path).resolve().as_posix().find(Path(pattern).as_posix()) != -1 
-                   for pattern in EXCLUDE_SPECIFIC):
-                continue
-                
-            file_extension = file_path.suffix.lower()
-            file_name = file_path.name.lower()
-            
-            if (file_extension in INCLUDE_EXTENSIONS or 
-                file_name in {'requirements.txt', 'setup.py', 'pyproject.toml', 
-                             'README.md', 'MANIFEST.in', 'tox.ini'}):
-                
-                relative_path = file_path.relative_to(directory)
-                print(relative_path)
-                
-                try:
-                    with file_path.open('r', encoding='utf-8') as infile:
-                        outfile.write(f'## {relative_path}\n')
-                        # outfile.write(f'```{file_extension.lstrip(".") if file_extension else "text"}\n')
-                        content = infile.read()
-                        outfile.write(f'{content}\n\n')
-                        # outfile.write('```\n\n')
-                except (UnicodeDecodeError, PermissionError) as e:
-                    outfile.write(f'Error reading file: {e}\n\n')
-                except Exception as e:
-                    outfile.write(f'Unexpected error reading file: {e}\n\n')
+# Exact file names to skip in both the code dump and the project tree
+EXCLUDE_FILES = {
+    ".DS_Store",
+    "Thumbs.db",
+    ".coverage",
+    "combine_py_files.py",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+}
 
-def get_project_structure(directory: str, output_file: str) -> None:
-    """
-    Generate a tree-like structure of the Python project.
-    
-    Args:
-        directory (str): Source directory path
-        output_file (str): Output file path
-    """
-    EXCLUDE_DIRS = {
-        'venv', 'env', 'ENV', '.git', 'dist', 'build', '__pycache__',
-        '.pytest_cache', 'coverage', '.mypy_cache'
-    }
-    
-    output_path = Path(output_file)
-    
-    with output_path.open('a', encoding='utf-8') as outfile:
+# File extensions to skip in both the code dump and the project tree
+EXCLUDE_SUFFIXES = {
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".sqlite",
+    ".sqlite3",
+    ".pyc",
+    ".pyo",
+    ".pyd",
+    ".log",
+    ".tmp",
+}
+
+# Files whose contents should be written to the combined text file
+INCLUDE_EXTENSIONS = {
+    ".py",
+    ".md",
+    ".js", "jsx",
+    ".ts", ".tsx",
+    # ".yaml", ".yml", ".json"
+}
+
+# Lowercase exact filenames whose contents should also be included
+INCLUDE_FILENAMES = {
+    "setup.py",
+    "readme.md",
+    "manifest.in",
+    "tox.ini",
+    # "requirements.txt", "pyproject.toml",
+}
+
+
+def _is_excluded_dir(name: str) -> bool:
+    return name in EXCLUDE_DIRS or name.endswith(".egg-info")
+
+
+def _is_excluded_file(file_path: Path, skip_paths: set[Path]) -> bool:
+    if file_path.name in EXCLUDE_FILES:
+        return True
+    if file_path.suffix.lower() in EXCLUDE_SUFFIXES:
+        return True
+    if file_path.resolve() in skip_paths:
+        return True
+    return False
+
+
+def write_python_files_to_text(directory: str, output_file: str) -> None:
+    """Write selected project source files to a single output file."""
+    root_dir = Path(directory).resolve()
+    output_path = Path(output_file).resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    skip_paths = {output_path}
+    if "__file__" in globals():
+        skip_paths.add(Path(__file__).resolve())
+
+    with output_path.open("w", encoding="utf-8") as outfile:
+        outfile.write("# Python Project Code\n\n")
+
+        for current_root, dirs, files in os.walk(root_dir, topdown=True):
+            # Prune excluded directories in-place so os.walk never enters them
+            dirs[:] = sorted(
+                (d for d in dirs if not _is_excluded_dir(d)),
+                key=str.lower,
+            )
+
+            current_path = Path(current_root)
+            for filename in sorted(files, key=str.lower):
+                file_path = current_path / filename
+
+                if _is_excluded_file(file_path, skip_paths):
+                    continue
+
+                ext = file_path.suffix.lower()
+                if ext not in INCLUDE_EXTENSIONS and filename.lower() not in INCLUDE_FILENAMES:
+                    continue
+
+                relative_path = file_path.relative_to(root_dir).as_posix()
+                print(relative_path)
+
+                try:
+                    content = file_path.read_text(encoding="utf-8")
+                    outfile.write(f"## {relative_path}\n")
+                    outfile.write(f"{content}\n\n")
+                except (UnicodeDecodeError, PermissionError) as e:
+                    outfile.write(f"## {relative_path}\nError reading file: {e}\n\n")
+                except OSError as e:
+                    outfile.write(f"## {relative_path}\nUnexpected error reading file: {e}\n\n")
+
+
+def get_project_structure(
+    directory: str,
+    output_file: str,
+    max_depth: int | None = None,
+) -> None:
+    """Append a clean, pruned directory tree of the project."""
+    root_dir = Path(directory).resolve()
+    output_path = Path(output_file).resolve()
+
+    skip_paths = {output_path}
+    if "__file__" in globals():
+        skip_paths.add(Path(__file__).resolve())
+
+    with output_path.open("a", encoding="utf-8") as outfile:
         outfile.write("\n# Project Structure\n\n")
         outfile.write("```\n")
-        print(outfile)
-        
-        def print_tree(dir_path: Path, prefix: str = ""):
+        outfile.write(f"{root_dir.name}/\n")
+
+        def print_tree(dir_path: Path, prefix: str = "", depth: int = 0) -> None:
+            if max_depth is not None and depth >= max_depth:
+                return
+
             try:
-                items = sorted(list(dir_path.iterdir()))
-                
-                items = [item for item in items 
-                        if item.name not in EXCLUDE_DIRS and 
-                        not any(excl in str(item) for excl in EXCLUDE_DIRS)]
-                
-                for index, item in enumerate(items):
-                    connector = "└── " if index == len(items) - 1 else "├── "
-                    
-                    if item.is_dir():
-                        outfile.write(f"{prefix}{connector}{item.name}/\n")
-                        extension = "    " if index == len(items) - 1 else "│   "
-                        print_tree(item, prefix + extension)
-                    else:
-                        outfile.write(f"{prefix}{connector}{item.name}\n")
+                entries = list(dir_path.iterdir())
             except (PermissionError, OSError):
-                pass
-        
-        print_tree(Path(directory))
+                return
+
+            filtered: list[Path] = []
+            for item in entries:
+                if item.is_dir():
+                    if not _is_excluded_dir(item.name):
+                        filtered.append(item)
+                else:
+                    if not _is_excluded_file(item, skip_paths):
+                        filtered.append(item)
+
+            # Sort directories first, then files, both alphabetically
+            filtered.sort(key=lambda p: (not p.is_dir(), p.name.lower()))
+
+            for index, item in enumerate(filtered):
+                is_last = index == len(filtered) - 1
+                connector = "└── " if is_last else "├── "
+
+                if item.is_dir():
+                    outfile.write(f"{prefix}{connector}{item.name}/\n")
+                    extension = "    " if is_last else "│   "
+                    print_tree(item, prefix + extension, depth + 1)
+                else:
+                    outfile.write(f"{prefix}{connector}{item.name}\n")
+
+        print_tree(root_dir)
         outfile.write("```\n\n")
 
+
 if __name__ == "__main__":
-    directory_path = 'C:/Users/MayaMukesh/.gemini/antigravity/scratch/finance-skills-agent'
-    output_file = 'myfiles/combined_python_code.txt'
+    directory_path = "C:/Users/MayaMukesh/.gemini/antigravity/scratch/finance-skills-agent"
+    output_file = "myfiles/combined_python_code.txt"
 
     write_python_files_to_text(directory_path, output_file)
     get_project_structure(directory_path, output_file)

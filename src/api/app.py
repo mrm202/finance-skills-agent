@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import uuid
+import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
@@ -20,7 +21,7 @@ from src.data.seed_db import ensure_seeded_database
 from src.mcp_servers.postgres_views_server import create_postgres_mcp_app
 from src.mcp_servers.sec_edgar_server import create_sec_edgar_mcp_app
 from src.mcp_servers.web_search_server import create_web_search_mcp_app
-from src.middleware.guardrails import SessionGuardrailTracker
+from src.middleware.guardrails import SessionGuardrailTracker, audit_draft_response
 from src.middleware.security_headers import SecurityHeadersMiddleware, SlidingWindowRateLimiter
 from src.middleware.sql_ast_guard import SQLSecurityError, validate_and_normalize_sql
 from src.orchestrator.graph import FinanceOrchestratorRuntime
@@ -29,7 +30,21 @@ from src.orchestrator.persistence import (
     ThreadMutexRegistry,
     checkpointer_lifespan,
 )
+from src.orchestrator.trace_events import utc_now_iso
+from src.tools.dataset_store import SignedDatasetStore
 from src.tools.ssrf_image_proxy import SSRFSecurityError, canonicalize_https_url, is_forbidden_ip
+
+class IngressProbeRequest(BaseModel):
+    session_key: str = Field(default="security-sandbox", min_length=1, max_length=64)
+    prompt: str = Field(..., min_length=1, max_length=4000)
+    reset_session: bool = False
+
+
+class OutputAuditProbeRequest(BaseModel):
+    draft_markdown: str = Field(..., min_length=1, max_length=8000)
+    allowed_proxy_paths: list[str] = Field(default_factory=list)
+    valid_dataset_refs: list[str] = Field(default_factory=list)
+    valid_sec_accessions: list[str] = Field(default_factory=list)
 
 
 class AnalyzeRequest(BaseModel):
@@ -84,6 +99,7 @@ def _build_initial_state(
         "allowed_proxy_paths": [],
         "kpi_summary": None,
         "chart_spec": None,
+        "chart_specs": [],
         "draft_narrative": "",
         "final_narrative": "",
         "audit_report": None,
@@ -105,6 +121,11 @@ logger = _configure_logging()
 def create_app(app_settings: Settings | None = None) -> FastAPI:
     cfg = app_settings or default_settings
 
+    shared_dataset_store = SignedDatasetStore(
+        secret_key=cfg.app_secret_key,
+        db_path=cfg.dataset_db_path,
+    )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         ensure_seeded_database(cfg.sqlite_db_path)
@@ -114,6 +135,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             db_path=cfg.sqlite_db_path,
             audit_db_path=cfg.audit_db_path,
             dataset_db_path=cfg.dataset_db_path,
+            dataset_store=shared_dataset_store,
             image_cache_db_path=cfg.image_cache_db_path,
             secret_key=cfg.app_secret_key,
             sec_user_agent=cfg.sec_edgar_user_agent,
@@ -142,7 +164,10 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         version="0.2.0",
         lifespan=lifespan,
     )
-    app.add_middleware(SecurityHeadersMiddleware, rate_limiter=SlidingWindowRateLimiter(max_requests=60, window_seconds=60))
+    app.add_middleware(
+        SecurityHeadersMiddleware,
+        rate_limiter=SlidingWindowRateLimiter(max_requests=60, window_seconds=60),
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(cfg.allowed_origins_set()),
@@ -157,8 +182,6 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         expected = f"Bearer {cfg.api_auth_token}"
         if not authorization or not hmac.compare_digest(authorization, expected):
             raise HTTPException(status_code=401, detail="Invalid or missing API Bearer token")
-
-    from src.tools.dataset_store import SignedDatasetStore
 
     mcp_dataset_store = SignedDatasetStore(secret_key=cfg.app_secret_key, db_path=cfg.dataset_db_path)
     app.mount(
@@ -183,6 +206,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             tavily_api_key=cfg.tavily_api_key,
             brave_api_key=cfg.brave_api_key,
             allowed_origins=cfg.allowed_origins_set(),
+            dataset_store=mcp_dataset_store,
         ),
     )
 
@@ -237,12 +261,16 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             "trace_id": trace_id,
             "thread_id": thread_id,
             "interrupted": "__interrupt__" in result,
-            "interrupt_payload": [i.value for i in result.get("__interrupt__", [])] if "__interrupt__" in result else None,
+            "interrupt_payload": (
+                [i.value for i in result.get("__interrupt__", [])] if "__interrupt__" in result else None
+            ),
             "final_narrative": result.get("final_narrative"),
             "kpi_summary": result.get("kpi_summary"),
             "chart_spec": result.get("chart_spec"),
+            "chart_specs": result.get("chart_specs") or [],
             "validated_images": result.get("validated_images"),
             "sql_results": result.get("sql_results"),
+            "web_findings": result.get("web_findings"),
             "sec_accessions": result.get("sec_accessions"),
             "audit_report": result.get("audit_report"),
             "hitl_decision": result.get("hitl_decision"),
@@ -285,7 +313,28 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         config = {"configurable": {"thread_id": thread_id}}
 
         async def event_generator() -> AsyncIterator[dict[str, str]]:
-            logger.info("[stream] Started trace=%s thread=%s query=%r", trace_id[:12], thread_id[:24], guard_res.sanitized_text[:80])
+            t_start = time.perf_counter()
+            runtime: FinanceOrchestratorRuntime = app.state.runtime
+            logger.info(
+                "[stream] Started trace=%s thread=%s query=%r",
+                trace_id[:12],
+                thread_id[:24],
+                guard_res.sanitized_text[:80],
+            )
+            yield {
+                "event": "meta",
+                "data": json.dumps(
+                    {
+                        "trace_id": trace_id,
+                        "thread_id": thread_id,
+                        "session_id": req.session_id,
+                        "started_at": utc_now_iso(),
+                        "ingress_latency_ms": round(guard_res.latency_ms, 2),
+                        "llm_mode": runtime.llm_mode,
+                        "persistence": "postgres" if cfg.database_url else "sqlite",
+                    }
+                ),
+            }
             try:
                 async with app.state.thread_mutex.acquire(thread_id):
                     async for chunk in app.state.graph.astream(
@@ -300,17 +349,28 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
                             logger.warning("[stream] Client disconnected trace=%s", trace_id[:12])
                             break
                         yield {"event": "langgraph", "data": json.dumps(chunk, default=str)}
-                logger.info("[stream] Completed trace=%s", trace_id[:12])
-                yield {"event": "done", "data": json.dumps({"trace_id": trace_id, "thread_id": thread_id})}
+                elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
+                logger.info("[stream] Completed trace=%s in %.1fms", trace_id[:12], elapsed_ms)
+                yield {
+                    "event": "done",
+                    "data": json.dumps(
+                        {
+                            "trace_id": trace_id,
+                            "thread_id": thread_id,
+                            "elapsed_ms": elapsed_ms,
+                            "completed_at": utc_now_iso(),
+                        }
+                    ),
+                }
             except Exception as exc:
                 logger.exception("[stream] Error trace=%s: %s", trace_id[:12], exc)
-                yield {"event": "error", "data": json.dumps({"detail": str(exc)})}
+                yield {"event": "error", "data": json.dumps({"detail": str(exc), "trace_id": trace_id})}
 
         return EventSourceResponse(
             event_generator(),
-            headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+            headers={"X-Accel-Buffering": "no"},
         )
-
+    
     @app.get("/api/v1/assets/img/{opaque_id}")
     async def get_proxied_image(opaque_id: str) -> Response:
         asset = app.state.runtime.image_proxy.get_asset(opaque_id)
@@ -350,7 +410,40 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         except SSRFSecurityError as exc:
             return {"allowed": False, "error": str(exc)}
 
+        sandbox_guardrails = SessionGuardrailTracker()
+
+    sandbox_guardrails = SessionGuardrailTracker()
+
+    @app.post("/api/v1/security/test-ingress")
+    async def test_ingress_guard(req: IngressProbeRequest) -> dict[str, Any]:
+        if req.reset_session:
+            sandbox_guardrails.reset_session(req.session_key)
+        res = sandbox_guardrails.inspect_ingress(req.session_key, req.prompt)
+        return {
+            "blocked": res.blocked,
+            "reason": res.reason,
+            "sanitized_text": res.sanitized_text,
+            "latency_ms": round(res.latency_ms, 3),
+            "cooldown_active": res.cooldown_active,
+        }
+
+    @app.post("/api/v1/security/test-output-audit")
+    async def test_output_audit_guard(req: OutputAuditProbeRequest) -> dict[str, Any]:
+        res = audit_draft_response(
+            req.draft_markdown,
+            allowed_proxy_paths=set(req.allowed_proxy_paths),
+            valid_dataset_refs=set(req.valid_dataset_refs),
+            valid_sec_accessions=set(req.valid_sec_accessions),
+        )
+        return {
+            "audited_markdown": res.audited_markdown,
+            "stripped_external_images": res.stripped_external_images,
+            "redactions_applied": res.redactions_applied,
+            "provenance_verified": res.provenance_verified,
+        }
+
     return app
+    
 
 
 app = create_app()

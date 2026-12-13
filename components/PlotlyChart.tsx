@@ -9,12 +9,64 @@ export interface PlotlySpec {
   provenance?: {
     dataset_ref_id?: string;
     template_name?: string;
+    x_col?: string;
+    y_col?: string;
+    y_cols?: string[];
+    series_col?: string | null;
+  };
+}
+
+function normalizeAxisTitle(
+  rawTitle: unknown
+): Record<string, unknown> | undefined {
+  if (typeof rawTitle === "string" && rawTitle.trim()) {
+    return {
+      text: rawTitle,
+      font: { color: "#94A3B8", size: 12 },
+      standoff: 10,
+    };
+  }
+  if (rawTitle && typeof rawTitle === "object") {
+    const obj = rawTitle as Record<string, unknown>;
+    const existingFont =
+      obj.font && typeof obj.font === "object"
+        ? (obj.font as Record<string, unknown>)
+        : {};
+    return {
+      ...obj,
+      font: { color: "#94A3B8", size: 12, ...existingFont },
+    };
+  }
+  return undefined;
+}
+
+function normalizeChartTitle(rawTitle: unknown): Record<string, unknown> {
+  if (typeof rawTitle === "string") {
+    return {
+      text: rawTitle,
+      x: 0.02,
+      font: { color: "#F8FAFC", size: 15, family: "Inter, system-ui, sans-serif" },
+    };
+  }
+  if (rawTitle && typeof rawTitle === "object") {
+    const obj = rawTitle as Record<string, unknown>;
+    return {
+      x: 0.02,
+      ...obj,
+      font: { color: "#F8FAFC", size: 15, family: "Inter, system-ui, sans-serif" },
+    };
+  }
+  return {
+    font: { color: "#F8FAFC", size: 15, family: "Inter, system-ui, sans-serif" },
   };
 }
 
 export function PlotlyChart({ spec }: { spec: PlotlySpec }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [showJson, setShowJson] = useState(false);
+
+  const traceCount = Array.isArray(spec.data) ? spec.data.length : 0;
+  const isMultiSeries = traceCount > 1;
 
   useEffect(() => {
     let active = true;
@@ -25,8 +77,7 @@ export function PlotlyChart({ spec }: { spec: PlotlySpec }) {
       const Plotly = (await import("plotly.js-dist-min")).default;
       if (!active || !el) return;
 
-      // Adapt declarative theme seamlessly to the dark FinOps workbench canvas
-      const darkTraces = spec.data.map((trace) => {
+      const darkTraces = (spec.data || []).map((trace) => {
         if (trace.type === "waterfall") {
           return {
             ...trace,
@@ -41,40 +92,67 @@ export function PlotlyChart({ spec }: { spec: PlotlySpec }) {
         return trace;
       });
 
-      const baseLayout = spec.layout || {};
-      const baseTitle =
-        typeof baseLayout.title === "object" && baseLayout.title !== null
-          ? (baseLayout.title as Record<string, unknown>)
+      const baseLayout = (spec.layout || {}) as Record<string, unknown>;
+      const baseXAxis =
+        baseLayout.xaxis && typeof baseLayout.xaxis === "object"
+          ? (baseLayout.xaxis as Record<string, unknown>)
           : {};
       const baseYAxis =
-        typeof baseLayout.yaxis === "object" && baseLayout.yaxis !== null
+        baseLayout.yaxis && typeof baseLayout.yaxis === "object"
           ? (baseLayout.yaxis as Record<string, unknown>)
           : {};
+      const baseLegend =
+        baseLayout.legend && typeof baseLayout.legend === "object"
+          ? (baseLayout.legend as Record<string, unknown>)
+          : {};
+
+      const showLegend =
+        typeof baseLayout.showlegend === "boolean"
+          ? baseLayout.showlegend
+          : isMultiSeries;
+
+      const firstTraceX = Array.isArray(darkTraces[0]?.x)
+        ? (darkTraces[0].x as unknown[])
+        : [];
+      const hasManyCategories = firstTraceX.length >= 7;
+
+      const xTitle = normalizeAxisTitle(baseXAxis.title);
+      const yTitle = normalizeAxisTitle(baseYAxis.title);
 
       await Plotly.newPlot(
         el,
         darkTraces,
         {
           ...baseLayout,
-          title: {
-            ...baseTitle,
-            font: { color: "#F8FAFC", size: 15, family: "Inter, system-ui, sans-serif" },
-          },
+          title: normalizeChartTitle(baseLayout.title),
           font: { color: "#CBD5E1", size: 12, family: "Inter, system-ui, sans-serif" },
           paper_bgcolor: "rgba(0,0,0,0)",
           plot_bgcolor: "rgba(15, 23, 42, 0.45)",
+          showlegend: showLegend,
+          legend: {
+            orientation: "h",
+            x: 0,
+            y: hasManyCategories ? -0.34 : -0.22,
+            ...baseLegend,
+            font: { color: "#CBD5E1", size: 11 },
+            bgcolor: "rgba(0,0,0,0)",
+          },
           xaxis: {
+            ...baseXAxis,
+            ...(xTitle ? { title: xTitle } : {}),
+            automargin: true,
+            tickangle: hasManyCategories ? -28 : baseXAxis.tickangle,
             gridcolor: "rgba(51, 65, 85, 0.35)",
             zerolinecolor: "rgba(51, 65, 85, 0.5)",
-            tickfont: { color: "#94A3B8" },
+            tickfont: { color: "#94A3B8", size: 11 },
           },
           yaxis: {
             ...baseYAxis,
+            ...(yTitle ? { title: yTitle } : {}),
             automargin: true,
             gridcolor: "rgba(51, 65, 85, 0.45)",
             zerolinecolor: "rgba(71, 85, 105, 0.7)",
-            tickfont: { color: "#94A3B8" },
-            titlefont: { color: "#94A3B8" },
+            tickfont: { color: "#94A3B8", size: 11 },
           },
           hoverlabel: {
             bgcolor: "#0F172A",
@@ -82,8 +160,13 @@ export function PlotlyChart({ spec }: { spec: PlotlySpec }) {
             font: { color: "#F8FAFC", size: 12 },
           },
           autosize: true,
-          height: 370,
-          margin: { t: 78, l: 60, r: 24, b: 44 },
+          height: showLegend ? 440 : 390,
+          margin: {
+            t: 72,
+            l: 72,
+            r: 24,
+            b: showLegend ? (hasManyCategories ? 130 : 100) : 64,
+          },
         },
         {
           responsive: true,
@@ -96,10 +179,12 @@ export function PlotlyChart({ spec }: { spec: PlotlySpec }) {
     return () => {
       active = false;
       if (el) {
-        import("plotly.js-dist-min").then((mod) => mod.default.purge(el)).catch(() => {});
+        import("plotly.js-dist-min")
+          .then((mod) => mod.default.purge(el))
+          .catch(() => {});
       }
     };
-  }, [spec, showJson]);
+  }, [spec, showJson, isMultiSeries]);
 
   return (
     <div className="overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/65 shadow-xl shadow-black/30 backdrop-blur-sm">
@@ -113,7 +198,7 @@ export function PlotlyChart({ spec }: { spec: PlotlySpec }) {
               Interactive Declarative Plotly Chart
             </h3>
             <p className="text-[11px] text-slate-400">
-              Pydantic v2 validated · hydrated from out-of-band SQL frame (zero{" "}
+              Pydantic v2 validated · hydrated from verified out-of-band dataset (zero{" "}
               <code>exec()</code>)
             </p>
           </div>
@@ -139,11 +224,11 @@ export function PlotlyChart({ spec }: { spec: PlotlySpec }) {
 
       <div className="p-3">
         {showJson ? (
-          <pre className="max-h-[360px] overflow-auto rounded-xl border border-slate-800 bg-slate-950/90 p-3 font-mono text-[11px] text-sky-200">
+          <pre className="max-h-[420px] overflow-auto rounded-xl border border-slate-800 bg-slate-950/90 p-3 font-mono text-[11px] text-sky-200">
             {JSON.stringify(spec, null, 2)}
           </pre>
         ) : (
-          <div ref={containerRef} className="min-h-[360px] w-full" />
+          <div ref={containerRef} className="min-h-[390px] w-full" />
         )}
       </div>
     </div>

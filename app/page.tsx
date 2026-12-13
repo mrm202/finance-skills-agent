@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
-  Activity,
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
@@ -19,6 +18,13 @@ import {
   XCircle,
 } from "lucide-react";
 import { BriefingMarkdown } from "@/components/BriefingMarkdown";
+import {
+  ExecutionTracePanel,
+  type LogLevel,
+  type RunTelemetry,
+  type StreamEventItem,
+  type TraceLogItem,
+} from "@/components/ExecutionTracePanel";
 import { PlotlyChart, type PlotlySpec } from "@/components/PlotlyChart";
 import { SecuritySandbox } from "@/components/SecuritySandbox";
 
@@ -39,22 +45,6 @@ interface KPISummary {
   disclosures: string[];
 }
 
-interface StreamEventItem {
-  id: string;
-  ns: string;
-  type: "skill" | "sql" | "image" | "chart" | "hitl";
-  label: string;
-  summary: string;
-  sql?: string;
-}
-
-interface TraceLogItem {
-  id: string;
-  ts: string;
-  stage: string;
-  message: string;
-}
-
 interface ValidatedImage {
   proxy_url?: string;
   verified_data_uri?: string;
@@ -71,6 +61,14 @@ interface AuditRecord {
   guardrail_status: string;
   hitl_decision: string | null;
 }
+
+interface UIErrorState {
+  title: string;
+  detail: string;
+}
+
+const TENANT_ID = "damco-demo";
+const USER_ID = "cfo-reviewer";
 
 const SCENARIOS = [
   {
@@ -108,14 +106,46 @@ function formatMoney(v: number): string {
   return `$${v.toFixed(2)}`;
 }
 
-function branchBadge(ns: string): { label: string; cls: string } {
-  if (ns.startsWith("sql_branch")) {
-    return { label: "SQL Branch", cls: "border-sky-500/30 bg-sky-500/15 text-sky-300" };
+function extractErrorDetail(payload: unknown, fallbackStatus: number): string {
+  if (typeof payload === "string" && payload.trim()) return payload;
+  if (payload && typeof payload === "object") {
+    const detail = (payload as { detail?: unknown }).detail;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    if (Array.isArray(detail)) {
+      return detail
+        .map((item) => {
+          if (typeof item === "string") return item;
+          if (item && typeof item === "object") {
+            const loc = Array.isArray((item as { loc?: unknown[] }).loc)
+              ? (item as { loc: unknown[] }).loc.join(".")
+              : "";
+            const msg = (item as { msg?: string }).msg || JSON.stringify(item);
+            return loc ? `${loc}: ${msg}` : msg;
+          }
+          return String(item);
+        })
+        .join("; ");
+    }
+    if (detail && typeof detail === "object") return JSON.stringify(detail);
+    return JSON.stringify(payload);
   }
-  if (ns.startsWith("web_branch")) {
-    return { label: "SEC & Web", cls: "border-amber-500/30 bg-amber-500/15 text-amber-300" };
-  }
-  return { label: "Synthesizer", cls: "border-emerald-500/30 bg-emerald-500/15 text-emerald-300" };
+  return `HTTP ${fallbackStatus}`;
+}
+
+function errorTitleForStatus(status: number): string {
+  if (status === 400) return "Ingress Guardrail Blocked";
+  if (status === 401) return "Authentication Required";
+  if (status === 409) return "Concurrent Run In Progress";
+  if (status === 422) return "Invalid Request Payload";
+  if (status === 429) return "Rate Limit Exceeded";
+  return `Request Failed (HTTP ${status})`;
+}
+
+function chartKey(spec: PlotlySpec): string {
+  const titleObj = spec.layout?.title as { text?: string } | string | undefined;
+  const title = typeof titleObj === "string" ? titleObj : String(titleObj?.text ?? "");
+  const ref = String(spec.provenance?.dataset_ref_id ?? "");
+  return `${ref}::${title}`;
 }
 
 export default function HomePage() {
@@ -131,13 +161,15 @@ export default function HomePage() {
   const [sessionId, setSessionId] = useState<string>("demo-session-1");
 
   const [running, setRunning] = useState<boolean>(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<UIErrorState | null>(null);
+  const [telemetry, setTelemetry] = useState<RunTelemetry>({
+    selectedBranches: [],
+    completedBranches: [],
+  });
   const [events, setEvents] = useState<StreamEventItem[]>([]);
   const [traceLogs, setTraceLogs] = useState<TraceLogItem[]>([]);
-  const [traceView, setTraceView] = useState<"milestones" | "logs">("milestones");
-  const [expandedSql, setExpandedSql] = useState<Record<string, boolean>>({});
   const [kpi, setKpi] = useState<KPISummary | null>(null);
-  const [chartSpec, setChartSpec] = useState<PlotlySpec | null>(null);
+  const [chartSpecs, setChartSpecs] = useState<PlotlySpec[]>([]);
   const [imageCard, setImageCard] = useState<ValidatedImage | null>(null);
   const [narrative, setNarrative] = useState<string>("");
   const [interrupted, setInterrupted] = useState<boolean>(false);
@@ -146,8 +178,19 @@ export default function HomePage() {
   const [auditRecords, setAuditRecords] = useState<AuditRecord[]>([]);
   const [activeTab, setActiveTab] = useState<"briefing" | "security" | "audit">("briefing");
 
-  const tenantId = "damco-demo";
-  const userId = "cfo-reviewer";
+  const [authRequired, setAuthRequired] = useState<boolean>(false);
+  const [apiToken, setApiToken] = useState<string>("");
+
+  const buildAuthHeaders = useCallback(
+    (extra?: Record<string, string>): Record<string, string> => {
+      const headers: Record<string, string> = { ...(extra ?? {}) };
+      if (apiToken.trim()) {
+        headers.Authorization = `Bearer ${apiToken.trim()}`;
+      }
+      return headers;
+    },
+    [apiToken]
+  );
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -158,45 +201,70 @@ export default function HomePage() {
         setEnvName(data.environment ?? "unknown");
         setLlmMode(data.llm_mode ?? "offline-deterministic");
         setPersistenceMode(data.persistence ?? "sqlite");
+        setAuthRequired(Boolean(data.auth_required));
       }
     } catch {
       setEnvName("offline");
     }
   }, []);
 
-  const refreshAudit = useCallback(async (sid: string) => {
-    try {
-      const res = await fetch(`/api/v1/audit/${tenantId}/${userId}/${sid}`);
-      if (res.ok) {
-        const data = await res.json();
-        setAuditRecords(data.records ?? []);
+  const refreshAudit = useCallback(
+    async (sid: string) => {
+      try {
+        const res = await fetch(`/api/v1/audit/${TENANT_ID}/${USER_ID}/${sid}`, {
+          headers: buildAuthHeaders(),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setAuditRecords(data.records ?? []);
+        }
+      } catch {
+        // ignore transient audit refresh errors
       }
-    } catch {
-      // ignore transient audit refresh errors
-    }
-  }, []);
+    },
+    [buildAuthHeaders]
+  );
 
   useEffect(() => {
     refreshHealth();
   }, [refreshHealth]);
 
   async function runAnalysis() {
-    const sid = `${sessionId}-${Date.now().toString(36)}`;
+    // Always generate a bounded session ID (< 32 chars) instead of appending onto prior runs.
+    const runStartedMs = Date.now();
+    const sid = `demo-${runStartedMs.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    let seq = 0;
+    const nextId = (prefix: string) => `${prefix}-${runStartedMs}-${++seq}`;
+
     setSessionId(sid);
     setRunning(true);
-    setErrorMsg(null);
+    setErrorState(null);
+    setTelemetry({
+      startedAtMs: runStartedMs,
+      selectedBranches: [],
+      completedBranches: [],
+    });
     setEvents([]);
     setTraceLogs([
       {
-        id: "client-start",
-        ts: new Date().toLocaleTimeString([], { hour12: false }),
+        id: nextId("log"),
+        ts: new Date(runStartedMs).toISOString(),
+        offsetMs: 0,
         stage: "client",
+        level: "info",
         message: `POST /api/v1/analyze/stream (${sid})`,
+        details: {
+          tenant_id: TENANT_ID,
+          user_id: USER_ID,
+          session_id: sid,
+          query,
+          include_chart: includeChart,
+          require_hitl: requireHitl,
+        },
       },
     ]);
-    setExpandedSql({});
     setKpi(null);
-    setChartSpec(null);
+    setChartSpecs([]);
     setImageCard(null);
     setNarrative("");
     setInterrupted(false);
@@ -207,10 +275,10 @@ export default function HomePage() {
     try {
       const streamRes = await fetch("/api/v1/analyze/stream", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
-          tenant_id: tenantId,
-          user_id: userId,
+          tenant_id: TENANT_ID,
+          user_id: USER_ID,
           session_id: sid,
           query,
           include_chart: includeChart,
@@ -219,8 +287,31 @@ export default function HomePage() {
       });
 
       if (!streamRes.ok) {
-        const errBody = await streamRes.json().catch(() => ({ detail: `HTTP ${streamRes.status}` }));
-        throw new Error(errBody.detail || `HTTP ${streamRes.status}`);
+        const responseText = await streamRes.text().catch(() => "");
+        let errorPayload: unknown = responseText || `HTTP ${streamRes.status}`;
+        if (responseText) {
+          try {
+            errorPayload = JSON.parse(responseText);
+          } catch {
+            // Keep the response body as plain text when it is not JSON.
+          }
+        }
+        const detail = extractErrorDetail(errorPayload, streamRes.status);
+        const title = errorTitleForStatus(streamRes.status);
+        setErrorState({ title, detail });
+        setTraceLogs((prev) => [
+          ...prev,
+          {
+            id: nextId("http-err"),
+            ts: new Date().toISOString(),
+            offsetMs: Math.max(0, Date.now() - runStartedMs),
+            stage: "gateway",
+            level: streamRes.status === 400 ? "security" : "error",
+            message: `${title}: ${detail}`,
+            details: { status: streamRes.status, payload: errorPayload },
+          },
+        ]);
+        return;
       }
 
       const reader = streamRes.body?.getReader();
@@ -228,121 +319,459 @@ export default function HomePage() {
       const decoder = new TextDecoder();
       let buffer = "";
 
+      const processFrame = (frame: string) => {
+        const lines = frame.split(/\r?\n/);
+        const eventLine = lines.find((line) => line.startsWith("event:"));
+        const frameEvent = eventLine ? eventLine.slice(6).trim() : "";
+        if (frameEvent === "ping") return;
+
+        const dataLines = lines
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).replace(/^ /, ""));
+        if (dataLines.length === 0) return;
+
+        const jsonStr = dataLines.join("\n").trim();
+        if (!jsonStr) return;
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        let chunk: any;
+        try {
+          chunk = JSON.parse(jsonStr);
+        } catch {
+          setTraceLogs((prev) => [
+            ...prev,
+            {
+              id: nextId("parse-error"),
+              ts: new Date().toISOString(),
+              offsetMs: Math.max(0, Date.now() - runStartedMs),
+              stage: "stream",
+              level: "error",
+              message: "Received invalid JSON frame from SSE stream.",
+              details: { raw_frame: jsonStr },
+            },
+          ]);
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const offsetMs = Math.max(0, Date.now() - runStartedMs);
+
+        if (frameEvent === "meta") {
+          setTelemetry((prev) => ({
+            ...prev,
+            traceId: chunk.trace_id,
+            threadId: chunk.thread_id,
+            ingressLatencyMs: chunk.ingress_latency_ms,
+            llmMode: chunk.llm_mode,
+          }));
+          setTraceLogs((prev) => [
+            ...prev,
+            {
+              id: nextId("meta"),
+              ts: chunk.started_at || nowIso,
+              offsetMs,
+              stage: "gateway",
+              level: "info",
+              message: `Stream opened (llm=${chunk.llm_mode}, ingress=${chunk.ingress_latency_ms}ms)`,
+              details: chunk,
+            },
+          ]);
+          return;
+        }
+
+        if (frameEvent === "done") {
+          setTelemetry((prev) => ({
+            ...prev,
+            serverElapsedMs: chunk.elapsed_ms,
+          }));
+          setTraceLogs((prev) => [
+            ...prev,
+            {
+              id: nextId("done"),
+              ts: chunk.completed_at || nowIso,
+              offsetMs,
+              stage: "gateway",
+              level: "success",
+              message: `Stream completed in ${chunk.elapsed_ms}ms`,
+              durationMs: chunk.elapsed_ms,
+              details: chunk,
+            },
+          ]);
+          return;
+        }
+
+        if (frameEvent === "error") {
+          const detail = extractErrorDetail(chunk, 500);
+          setErrorState({ title: "Analysis Stream Error", detail });
+          setTraceLogs((prev) => [
+            ...prev,
+            {
+              id: nextId("err"),
+              ts: nowIso,
+              offsetMs,
+              stage: "stream",
+              level: "error",
+              message: detail,
+              details: chunk,
+            },
+          ]);
+          return;
+        }
+
+        const ns = Array.isArray(chunk.ns) && chunk.ns.length > 0 ? chunk.ns.join(" > ") : "root";
+
+        if (chunk.type === "custom" && chunk.data) {
+          const evName = String(chunk.data.event ?? "custom");
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const payload = (chunk.data.data ?? {}) as Record<string, any>;
+          const evTs = typeof payload.ts === "string" ? payload.ts : nowIso;
+
+          if (evName === "trace_log") {
+            const rawLevel = String(payload.level ?? "info");
+            const level: LogLevel =
+              rawLevel === "success" ||
+              rawLevel === "warn" ||
+              rawLevel === "error" ||
+              rawLevel === "security"
+                ? rawLevel
+                : "info";
+            setTraceLogs((prev) => [
+              ...prev,
+              {
+                id: nextId("log"),
+                ts: evTs,
+                offsetMs,
+                stage: String(payload.stage ?? ns),
+                level,
+                message: String(payload.message ?? ""),
+                durationMs:
+                  typeof payload.duration_ms === "number" ? payload.duration_ms : undefined,
+                details: payload.details as Record<string, unknown> | undefined,
+              },
+            ]);
+            return;
+          }
+
+          if (evName === "route_planned") {
+            const branches = Array.isArray(payload.selected_branches)
+              ? (payload.selected_branches as string[])
+              : [];
+            setTelemetry((prev) => ({ ...prev, selectedBranches: branches }));
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("route"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "route",
+                label: "Semantic Router Plan",
+                summary: `Branches: ${branches.join(", ")} · Quarter: ${payload.fiscal_quarter ?? "—"}`,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "agent_call") {
+            const chosen = Array.isArray(payload.chosen_tools) ? payload.chosen_tools : [];
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("agent"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "agent",
+                label: `Agent Call (${payload.stage ?? ns})`,
+                summary:
+                  chosen.length > 0
+                    ? `Requested ${chosen.length} tool(s): ${chosen.join(", ")}`
+                    : `Final response (${String(payload.output_content ?? "").length} chars)`,
+                durationMs:
+                  typeof payload.duration_ms === "number" ? payload.duration_ms : undefined,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "tool_call") {
+            const status = String(payload.status ?? "success");
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("tool"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "tool",
+                label: `Tool: ${payload.tool ?? "unknown"}`,
+                summary: `status=${status} · branch=${payload.branch ?? ns}`,
+                durationMs:
+                  typeof payload.duration_ms === "number" ? payload.duration_ms : undefined,
+                status,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "skill_activated") {
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("skill"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "skill",
+                label: `Skill Pinned: ${payload["skill.name"]}`,
+                summary: `SHA-256 ${String(payload["skill.sha256"] ?? "").slice(0, 12)}… · ~${payload["skill.tokens_injected"]} tok`,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "sql_executed") {
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("sql"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "sql",
+                label: "AST-Validated Read-Only SQL",
+                summary: `${payload.row_count ?? 0} row(s) → ${payload.dataset_ref_id ?? ""}`,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "sec_facts_loaded") {
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("sec"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "sec",
+                label: `SEC EDGAR XBRL (${payload.ticker || payload.cik || "Filing"})`,
+                summary: `${payload.entity_name ?? ""} · ${(payload.quarters || []).length} quarter(s)`,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "market_entities_resolved") {
+            const syms = Array.isArray(payload.sample_symbols)
+              ? payload.sample_symbols.join(", ")
+              : "";
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("ent"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "web",
+                label: "Market Tickers Resolved",
+                summary: `${payload.count ?? 0} ticker(s) via ${payload.mode ?? "search"}${syms ? ` (${syms})` : ""}`,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "market_dataset_loaded") {
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("mkt"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "web",
+                label: `Market Dataset (${payload.kind ?? "data"})`,
+                summary: `${payload.row_count ?? 0} row(s) → ${payload.dataset_ref_id ?? "none"}`,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "dataset_aggregated") {
+            const groups = Array.isArray(payload.group_by) ? payload.group_by.join(", ") : "";
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("agg"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "aggregate",
+                label: "Host Python Aggregation",
+                summary: `${payload.row_count ?? 0} row(s) grouped by ${groups || "all"} → ${payload.dataset_ref_id ?? ""}`,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "kpi_computed") {
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("kpi"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "kpi",
+                label: "Deterministic SaaS & GAAP KPIs",
+                summary: `NRR ${Number(payload.nrr_pct ?? 0).toFixed(1)}% · GRR ${Number(payload.grr_pct ?? 0).toFixed(1)}% · R40 ${Number(payload.rule_of_40 ?? 0).toFixed(1)}%`,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "web_search_completed") {
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("web"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "web",
+                label: "Spotlit Financial Web Search",
+                summary: `${payload.result_count ?? 0} source(s) via ${payload.provider ?? "web"}`,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "image_card") {
+            setImageCard(payload as ValidatedImage);
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("img"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "image",
+                label: "SSRF-Proxied Visual Verified",
+                summary: `${payload.source_host} → ${payload.proxy_url}`,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "chart_spec") {
+            setChartSpecs((prev) => {
+              const nextKey = chartKey(payload as PlotlySpec);
+              if (prev.some((c) => chartKey(c) === nextKey)) return prev;
+              return [...prev, payload as PlotlySpec];
+            });
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("chart"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "chart",
+                label: "Declarative Plotly Spec Built",
+                summary: `Bound to ${String(payload.provenance?.dataset_ref_id ?? "verified")}`,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "post_model_audit" || evName === "audit_committed") {
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("audit"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "audit",
+                label:
+                  evName === "audit_committed"
+                    ? "WORM Audit Ledger Committed"
+                    : "@after_model Audit",
+                summary:
+                  evName === "audit_committed"
+                    ? `Row #${payload.audit_id} (${payload.guardrail_status})`
+                    : `provenance_verified=${String(payload.provenance_verified)}`,
+                data: payload,
+              },
+            ]);
+          } else if (evName === "hitl_interrupt") {
+            setInterrupted(true);
+            setInterruptPreview(payload);
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("hitl"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "hitl",
+                label: "HITL interrupt() Gate Paused",
+                summary: "Checkpointed under durability=sync; awaiting reviewer decision",
+                data: payload,
+              },
+            ]);
+          } else if (evName === "guardrail_blocked") {
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("guard"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "security",
+                label: `Guardrail Blocked (${payload.guard ?? "Policy"})`,
+                summary: String(payload.reason ?? "Blocked"),
+                status: "blocked",
+                data: payload,
+              },
+            ]);
+          }
+        } else if (chunk.type === "updates" && chunk.data) {
+          if (ns === "root") {
+            const finishedKeys = Object.keys(chunk.data).filter((k) =>
+              ["sql_branch", "web_branch", "kpi_branch", "synthesize", "hitl_gate"].includes(k)
+            );
+            if (finishedKeys.length > 0) {
+              setTelemetry((prev) => ({
+                ...prev,
+                completedBranches: Array.from(
+                  new Set([...prev.completedBranches, ...finishedKeys])
+                ),
+              }));
+            }
+          }
+          const synth = chunk.data.synthesize;
+          if (synth) {
+            if (synth.kpi_summary) setKpi(synth.kpi_summary);
+            if (Array.isArray(synth.chart_specs) && synth.chart_specs.length > 0) {
+              setChartSpecs(synth.chart_specs);
+            } else if (synth.chart_spec) {
+              setChartSpecs([synth.chart_spec]);
+            }
+            if (synth.final_narrative) setNarrative(synth.final_narrative);
+          }
+          const hitlNode = chunk.data.hitl_gate;
+          if (hitlNode?.hitl_decision) {
+            setHitlDecision(hitlNode.hitl_decision);
+          }
+        }
+      };
+
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          buffer += decoder.decode();
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
         const frames = buffer.split(/\r?\n\r?\n/);
         buffer = frames.pop() ?? "";
-
-        for (const frame of frames) {
-          const eventLine = frame.split(/\r?\n/).find((l) => l.startsWith("event:"));
-          const frameEvent = eventLine ? eventLine.slice(6).trim() : "";
-          if (frameEvent === "done") {
-            continue;
-          }
-          const dataLine = frame.split(/\r?\n/).find((l) => l.startsWith("data:"));
-          if (!dataLine) continue;
-          const jsonStr = dataLine.slice(5).trim();
-          if (!jsonStr) continue;
-          const chunk = JSON.parse(jsonStr);
-          if (frameEvent === "error") {
-            throw new Error(String(chunk.detail || "Backend streaming error"));
-          }
-          const ns = Array.isArray(chunk.ns) && chunk.ns.length > 0 ? chunk.ns.join(" > ") : "root";
-
-          if (chunk.type === "custom" && chunk.data) {
-            const evName = String(chunk.data.event ?? "custom");
-            const payload = chunk.data.data ?? {};
-            if (evName === "trace_log") {
-              setTraceLogs((prev) => [
-                ...prev,
-                {
-                  id: `${Date.now()}-${Math.random()}`,
-                  ts: new Date().toLocaleTimeString([], { hour12: false }),
-                  stage: String(payload.stage ?? ns),
-                  message: String(payload.message ?? ""),
-                },
-              ]);
-            } else if (evName === "skill_activated") {
-              setEvents((prev) => [
-                ...prev,
-                {
-                  id: `${Date.now()}-${Math.random()}`,
-                  ns,
-                  type: "skill",
-                  label: `${payload["skill.name"]}`,
-                  summary: `SHA-256 ${String(payload["skill.sha256"] ?? "").slice(0, 10)}… · ~${payload["skill.tokens_injected"]} tok`,
-                },
-              ]);
-            } else if (evName === "sql_executed") {
-              setEvents((prev) => [
-                ...prev,
-                {
-                  id: `${Date.now()}-${Math.random()}`,
-                  ns,
-                  type: "sql",
-                  label: "AST-Validated Read-Only SQL",
-                  summary: `Offloaded to ${String(payload.dataset_ref_id ?? "")}`,
-                  sql: String(payload.sql ?? ""),
-                },
-              ]);
-            } else if (evName === "image_card") {
-              setImageCard(payload);
-              setEvents((prev) => [
-                ...prev,
-                {
-                  id: `${Date.now()}-${Math.random()}`,
-                  ns,
-                  type: "image",
-                  label: "SSRF-Proxied Visual Verified",
-                  summary: `${payload.source_host} → ${payload.proxy_url}`,
-                },
-              ]);
-            } else if (evName === "chart_spec") {
-              setChartSpec(payload);
-              setEvents((prev) => [
-                ...prev,
-                {
-                  id: `${Date.now()}-${Math.random()}`,
-                  ns,
-                  type: "chart",
-                  label: "Declarative Plotly Spec Built",
-                  summary: `Bound to ${String(payload.provenance?.dataset_ref_id ?? "verified")}`,
-                },
-              ]);
-            } else if (evName === "hitl_interrupt") {
-              setInterrupted(true);
-              setInterruptPreview(payload);
-              setEvents((prev) => [
-                ...prev,
-                {
-                  id: `${Date.now()}-${Math.random()}`,
-                  ns,
-                  type: "hitl",
-                  label: "HITL interrupt() Gate Paused",
-                  summary: "Checkpointed under durability=sync; awaiting reviewer decision",
-                },
-              ]);
-            }
-          } else if (chunk.type === "updates" && chunk.data) {
-            const synth = chunk.data.synthesize;
-            if (synth) {
-              if (synth.kpi_summary) setKpi(synth.kpi_summary);
-              if (synth.chart_spec) setChartSpec(synth.chart_spec);
-              if (synth.final_narrative) setNarrative(synth.final_narrative);
-            }
-            const hitlNode = chunk.data.hitl_gate;
-            if (hitlNode?.hitl_decision) {
-              setHitlDecision(hitlNode.hitl_decision);
-            }
-          }
-        }
+        for (const frame of frames) processFrame(frame);
       }
 
+      if (buffer.trim()) processFrame(buffer);
       await refreshAudit(sid);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      const detail = err instanceof Error ? err.message : String(err);
+      setErrorState({
+        title: "Execution Error",
+        detail,
+      });
+      setTraceLogs((prev) => [
+        ...prev,
+        {
+          id: nextId("client-err"),
+          ts: new Date().toISOString(),
+          offsetMs: Math.max(0, Date.now() - runStartedMs),
+          stage: "client",
+          level: "error",
+          message: detail,
+        },
+      ]);
     } finally {
       setRunning(false);
     }
@@ -350,14 +779,14 @@ export default function HomePage() {
 
   async function handleResume(approved: boolean) {
     setRunning(true);
-    setErrorMsg(null);
+    setErrorState(null);
     try {
       const res = await fetch("/api/v1/analyze/resume", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
-          tenant_id: tenantId,
-          user_id: userId,
+          tenant_id: TENANT_ID,
+          user_id: USER_ID,
           session_id: sessionId,
           approved,
           reviewer_note: approved
@@ -365,19 +794,29 @@ export default function HomePage() {
             : "Rejected export request",
         }),
       });
-      if (!res.ok) throw new Error(`Resume failed (HTTP ${res.status})`);
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+        setErrorState({
+          title: errorTitleForStatus(res.status),
+          detail: extractErrorDetail(errBody, res.status),
+        });
+        return;
+      }
       const data = await res.json();
       setInterrupted(false);
       setHitlDecision(data.hitl_decision);
       await refreshAudit(sessionId);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorState({
+        title: "HITL Resume Failed",
+        detail: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setRunning(false);
     }
   }
 
-  const skillEntries = Object.entries(verifiedSkills);
+  const skillEntries = Object.entries(verifiedSkills) as [string, string][];
 
   return (
     <div className="min-h-screen">
@@ -519,6 +958,20 @@ export default function HomePage() {
             })}
           </div>
 
+          {authRequired && (
+            <div className="mb-3 flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-xs">
+              <Lock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <span className="shrink-0 font-medium text-amber-200">API Bearer Token:</span>
+              <input
+                type="password"
+                value={apiToken}
+                onChange={(e) => setApiToken(e.target.value)}
+                placeholder="Paste API_AUTH_TOKEN to unlock analyze & audit endpoints"
+                className="flex-1 rounded-lg border border-amber-500/30 bg-slate-950/90 px-2.5 py-1 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+              />
+            </div>
+          )}
+
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
             <div className="relative flex-1">
               <input
@@ -528,7 +981,7 @@ export default function HomePage() {
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !running) runAnalysis();
                 }}
-                placeholder="Ask a financial question across internal SaaS views and SEC EDGAR filings..."
+                placeholder="Ask a financial question across internal SaaS views, SEC EDGAR filings, or public markets..."
                 className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-4 py-3 text-sm text-slate-100 placeholder-slate-500 shadow-inner focus:border-sky-500 focus:outline-none"
               />
             </div>
@@ -548,7 +1001,7 @@ export default function HomePage() {
                     includeChart ? "bg-sky-400" : "bg-slate-600"
                   }`}
                 />
-                Plotly Waterfall
+                Interactive Chart
               </button>
 
               <button
@@ -580,11 +1033,11 @@ export default function HomePage() {
             </div>
           </div>
 
-          {errorMsg && (
+          {errorState && (
             <div className="mt-3 flex items-center gap-2.5 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-2.5 text-xs text-rose-200">
               <XCircle className="h-4 w-4 shrink-0 text-rose-400" />
               <span>
-                <strong>Ingress Guardrail Blocked:</strong> {errorMsg}
+                <strong>{errorState.title}:</strong> {errorState.detail}
               </span>
             </div>
           )}
@@ -650,116 +1103,16 @@ export default function HomePage() {
 
         {activeTab === "briefing" && (
           <div className="grid gap-6 lg:grid-cols-12">
-            {/* Left 4 cols: Execution Pipeline & Proxied Visual */}
+            {/* Left 4 cols: Execution Trace & Proxied Visual */}
             <aside className="space-y-5 lg:col-span-4">
-              <div className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-4 shadow-xl shadow-black/25">
-                <div className="mb-3 flex items-center justify-between border-b border-slate-800/80 pb-3">
-                  <span className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-200">
-                    <Activity className="h-3.5 w-3.5 text-sky-400" />
-                    Execution Trace
-                  </span>
-                  <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[10px]">
-                    <button
-                      type="button"
-                      onClick={() => setTraceView("milestones")}
-                      className={`rounded-md px-2 py-0.5 font-medium transition ${
-                        traceView === "milestones"
-                          ? "bg-sky-500/20 text-sky-300"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      Steps ({events.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTraceView("logs")}
-                      className={`rounded-md px-2 py-0.5 font-medium transition ${
-                        traceView === "logs"
-                          ? "bg-emerald-500/20 text-emerald-300"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      Live Logs ({traceLogs.length})
-                    </button>
-                  </div>
-                </div>
-
-                {traceView === "logs" ? (
-                  traceLogs.length === 0 ? (
-                    <p className="py-2 text-xs text-slate-400">
-                      Click <strong className="text-slate-200">Run Analysis</strong> to stream live
-                      backend execution logs.
-                    </p>
-                  ) : (
-                    <div className="max-h-96 space-y-1.5 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px]">
-                      {traceLogs.map((log) => (
-                        <div key={log.id} className="leading-relaxed text-slate-300">
-                          <span className="text-slate-500">[{log.ts}]</span>{" "}
-                          <span className="text-emerald-400">[{log.stage}]</span>{" "}
-                          <span className="break-all">{log.message}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )
-                ) : events.length === 0 ? (
-                  <div className="space-y-3 py-2 text-xs text-slate-400">
-                    <p>
-                      Click <strong className="text-slate-200">Run Analysis</strong> to watch
-                      parallel LangGraph <code className="text-sky-300">Send()</code> subgraphs
-                      execute with deterministic hooks.
-                    </p>
-                  </div>
-                ) : (
-                  <ol className="relative space-y-2.5 border-l border-slate-800 pl-3.5">
-                    {events.map((ev) => {
-                      const badge = branchBadge(ev.ns);
-                      const isOpen = !!expandedSql[ev.id];
-                      return (
-                        <li
-                          key={ev.id}
-                          className="relative rounded-xl border border-slate-800/90 bg-slate-950/85 p-3 text-xs"
-                        >
-                          <span className="absolute -left-[19px] top-4 h-2 w-2 rounded-full bg-sky-400 ring-4 ring-slate-900" />
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-slate-100">{ev.label}</span>
-                            <span
-                              className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium ${badge.cls}`}
-                            >
-                              {badge.label}
-                            </span>
-                          </div>
-                          <p className="mt-1 break-all font-mono text-[11px] text-slate-400">
-                            {ev.summary}
-                          </p>
-                          {ev.sql && (
-                            <div className="mt-2">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedSql((prev) => ({ ...prev, [ev.id]: !prev[ev.id] }))
-                                }
-                                className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-400 hover:text-sky-300"
-                              >
-                                {isOpen ? "Hide validated SQL" : "Inspect validated SQL"}
-                                {isOpen ? (
-                                  <ChevronUp className="h-3 w-3" />
-                                ) : (
-                                  <ChevronDown className="h-3 w-3" />
-                                )}
-                              </button>
-                              {isOpen && (
-                                <pre className="mt-1.5 overflow-x-auto rounded-lg border border-slate-800 bg-slate-900 p-2 font-mono text-[10.5px] text-sky-200">
-                                  {ev.sql}
-                                </pre>
-                              )}
-                            </div>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ol>
-                )}
-              </div>
+              <ExecutionTracePanel
+                running={running}
+                interrupted={interrupted}
+                hasError={Boolean(errorState)}
+                telemetry={telemetry}
+                events={events}
+                traceLogs={traceLogs}
+              />
 
               {imageCard && (
                 <div className="overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/65 shadow-xl shadow-black/25">
@@ -791,9 +1144,9 @@ export default function HomePage() {
               )}
             </aside>
 
-            {/* Right 8 cols: Ready Topology OR KPIs + HITL + Plotly + Briefing */}
+            {/* Right 8 cols: Ready Topology OR KPIs + HITL + Multi-Chart Plotly + Briefing */}
             <main className="space-y-5 lg:col-span-8">
-              {running && !kpi && !narrative && (
+              {running && !kpi && chartSpecs.length === 0 && !narrative && (
                 <div className="space-y-4">
                   <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
                     {[0, 1, 2, 3].map((idx) => (
@@ -807,7 +1160,7 @@ export default function HomePage() {
                 </div>
               )}
 
-              {!running && !kpi && !narrative && !interrupted && (
+              {!running && !kpi && chartSpecs.length === 0 && !narrative && !interrupted && (
                 <div className="rounded-2xl border border-slate-800/90 bg-slate-900/55 p-6 shadow-xl shadow-black/25">
                   <div className="mb-4 flex items-center gap-2.5">
                     <GitBranch className="h-4 w-4 text-sky-400" />
@@ -822,8 +1175,9 @@ export default function HomePage() {
                         Branch 1: Text2SQL
                       </div>
                       <p className="text-xs leading-relaxed text-slate-400">
-                        Reads curated <code className="text-slate-300">sem_finance_*</code> views via{" "}
-                        <code className="text-slate-300">sqlglot</code> AST guard. Zero web egress.
+                        Reads curated <code className="text-slate-300">sem_finance_*</code> views
+                        via <code className="text-slate-300">sqlglot</code> AST guard. Zero web
+                        egress.
                       </p>
                     </div>
                     <div className="rounded-xl border border-amber-500/20 bg-slate-950/75 p-4">
@@ -832,8 +1186,9 @@ export default function HomePage() {
                         Branch 2: SEC & Proxy
                       </div>
                       <p className="text-xs leading-relaxed text-slate-400">
-                        Spotlit 10-K/10-Q XBRL facts (<code className="text-slate-300">Q4 = FY - 9M</code>)
-                        + IP-pinned SSRF image proxy. Zero DB credentials.
+                        Spotlit 10-K/10-Q XBRL facts (
+                        <code className="text-slate-300">Q4 = FY - 9M</code>) + IP-pinned SSRF
+                        image proxy. Zero DB credentials.
                       </p>
                     </div>
                     <div className="rounded-xl border border-emerald-500/20 bg-slate-950/75 p-4">
@@ -962,7 +1317,13 @@ export default function HomePage() {
                 </>
               )}
 
-              {chartSpec && <PlotlyChart spec={chartSpec} />}
+              {chartSpecs.length > 0 && (
+                <div className="space-y-5">
+                  {chartSpecs.map((spec, idx) => (
+                    <PlotlyChart key={`${chartKey(spec)}-${idx}`} spec={spec} />
+                  ))}
+                </div>
+              )}
 
               {narrative && (
                 <div className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-5 shadow-xl shadow-black/25">

@@ -240,3 +240,18 @@ def extract_tool_payload(messages: list[BaseMessage], tool_name: str, index: int
         except json.JSONDecodeError:
             return {"text": raw}
     return None
+
+def extract_all_tool_payloads(messages: list[BaseMessage], tool_name: str) -> list[dict[str, Any]]:
+    """Return all successful JSON payloads produced by a given tool in chronological order."""
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        if isinstance(m, ToolMessage) and m.name == tool_name and m.status != "error":
+            raw = m.content
+            if isinstance(raw, str):
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        out.append(parsed)
+                except json.JSONDecodeError:
+                    pass
+    return out

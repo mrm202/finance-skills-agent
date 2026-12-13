@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any
 
-from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send, interrupt
 
@@ -24,24 +22,9 @@ from src.orchestrator.subgraphs import (
     build_synthesizer_subgraph,
     build_web_researcher_subgraph,
 )
+from src.orchestrator.trace_events import emit_custom_event, emit_trace_log
 from src.tools.dataset_store import SignedDatasetStore
 from src.tools.ssrf_image_proxy import SSRFSafeImageProxy
-
-
-logger = logging.getLogger("finops.graph")
-
-
-def _emit_custom_event(event_type: str, payload: dict[str, Any]) -> None:
-    try:
-        writer = get_stream_writer()
-        writer({"event": event_type, "data": payload})
-    except Exception:
-        pass
-
-
-def _emit_log(stage: str, message: str) -> None:
-    logger.info("[%s] %s", stage, message)
-    _emit_custom_event("trace_log", {"stage": stage, "message": message})
 
 
 class FinanceOrchestratorRuntime:
@@ -58,6 +41,7 @@ class FinanceOrchestratorRuntime:
         sec_user_agent: str,
         sec_max_rps: float = 8.0,
         dataset_db_path: Path | None = None,
+        dataset_store: SignedDatasetStore | None = None,
         image_cache_db_path: Path | None = None,
         llm_api_key: str | None = None,
         llm_base_url: str = "https://api.openai.com/v1",
@@ -81,12 +65,16 @@ class FinanceOrchestratorRuntime:
             lock_path=skills_lock_path,
             branch_tool_rbac=HOST_BRANCH_RBAC,
         )
-        self.dataset_store = SignedDatasetStore(secret_key=secret_key, db_path=dataset_db_path)
+        self.dataset_store = dataset_store or SignedDatasetStore(
+            secret_key=secret_key,
+            db_path=dataset_db_path,
+        )
         self.postgres_mcp = PostgresViewsMCPService(db_path=db_path, dataset_store=self.dataset_store)
         self.sec_mcp = SECEdgarMCPService(user_agent=sec_user_agent, max_rps=sec_max_rps)
         self.web_search_mcp = WebSearchMCPService(
             tavily_api_key=tavily_api_key,
             brave_api_key=brave_api_key,
+            dataset_store=self.dataset_store,
         )
         self.image_proxy = SSRFSafeImageProxy(db_path=image_cache_db_path)
         self.audit_ledger = AppendOnlyAuditLedger(audit_db_path)
@@ -129,16 +117,28 @@ class FinanceOrchestratorRuntime:
 
         async def route_node(state: FinanceState) -> dict[str, Any]:
             plan = route_finance_query(state["query"], require_hitl=state.get("require_hitl", False))
-            _emit_log(
+            include_chart = plan.include_chart or state.get("include_chart", False)
+            plan_payload = {
+                "selected_branches": plan.selected_branches,
+                "fiscal_quarter": plan.fiscal_quarter,
+                "cik": plan.cik,
+                "include_chart": include_chart,
+                "require_hitl": plan.require_hitl,
+            }
+            emit_custom_event("route_planned", plan_payload)
+            emit_trace_log(
                 "route",
-                f"branches={plan.selected_branches} quarter={plan.fiscal_quarter} cik={plan.cik} chart={plan.include_chart} hitl={plan.require_hitl}",
+                f"Dispatched {len(plan.selected_branches)} branch(es): {', '.join(plan.selected_branches)}",
+                level="info",
+                details=plan_payload,
             )
             return {
                 "selected_branches": plan.selected_branches,
                 "fiscal_quarter": plan.fiscal_quarter,
                 "cik": plan.cik,
-                "include_chart": plan.include_chart or state.get("include_chart", False),
+                "include_chart": include_chart,
                 "require_hitl": plan.require_hitl,
+                "chart_specs": [],
             }
 
         def dispatch_branches(state: FinanceState) -> list[Send]:
@@ -158,15 +158,19 @@ class FinanceOrchestratorRuntime:
             return sends
 
         async def kpi_branch_node(branch_input: BranchTaskInput) -> dict[str, Any]:
-            return {
-                "skill_audit_events": {
-                    "kpi_branch": {
-                        "branch_scope": "host_math_isolated",
-                        "network_egress": False,
-                        "db_credentials": False,
-                    }
-                }
+            isolation = {
+                "branch_scope": "host_math_isolated",
+                "network_egress": False,
+                "db_credentials": False,
+                "fiscal_quarter": branch_input["fiscal_quarter"],
             }
+            emit_trace_log(
+                "kpi_branch",
+                "Isolated host-math boundary ready (zero egress, zero DB creds)",
+                level="info",
+                details=isolation,
+            )
+            return {"skill_audit_events": {"kpi_branch": isolation}}
 
         async def hitl_gate_node(state: FinanceState) -> dict[str, Any]:
             decision: dict[str, Any] = {"approved": True, "mode": "auto"}
@@ -180,11 +184,20 @@ class FinanceOrchestratorRuntime:
                     "dataset_refs": state.get("dataset_refs", []),
                     "kpi_summary": state.get("kpi_summary"),
                 }
-                _emit_custom_event("hitl_interrupt", preview)
+                emit_custom_event("hitl_interrupt", preview)
+                emit_trace_log(
+                    "hitl_gate",
+                    "Paused at HITL interrupt() gate awaiting reviewer decision",
+                    level="warn",
+                    details={"action": preview["action"], "dataset_refs": preview["dataset_refs"]},
+                )
                 decision = interrupt(preview)
 
             skill_digests = {name: s.sha256 for name, s in self.registry.skills.items()}
             sql_branch = (state.get("sql_results") or {}).get("sql_branch") or {}
+            guardrail_status = (
+                "PASS" if (state.get("audit_report") or {}).get("provenance_verified") else "WARN"
+            )
             audit_id = self.audit_ledger.record(
                 trace_id=state["trace_id"],
                 thread_id=state["thread_id"],
@@ -194,10 +207,24 @@ class FinanceOrchestratorRuntime:
                 validated_sql=sql_branch.get("mrr_validated_sql"),
                 sec_accessions=state.get("sec_accessions", []),
                 kpi_payload=state.get("kpi_summary"),
-                guardrail_status="PASS" if (state.get("audit_report") or {}).get("provenance_verified") else "WARN",
+                guardrail_status=guardrail_status,
                 hitl_decision=str(decision),
             )
-            _emit_log("audit", f"Committed WORM ledger row #{audit_id} (decision={decision})")
+            audit_event = {
+                "audit_id": audit_id,
+                "trace_id": state["trace_id"],
+                "guardrail_status": guardrail_status,
+                "hitl_decision": decision,
+                "dataset_refs": state.get("dataset_refs", []),
+                "sec_accessions": state.get("sec_accessions", []),
+            }
+            emit_custom_event("audit_committed", audit_event)
+            emit_trace_log(
+                "audit",
+                f"Committed WORM ledger row #{audit_id} ({guardrail_status})",
+                level="success",
+                details=audit_event,
+            )
             return {"hitl_decision": decision}
 
         builder.add_node("route", route_node)

@@ -14,19 +14,11 @@ from langgraph.types import Command
 
 from src.middleware.sql_ast_guard import SQLSecurityError, validate_and_normalize_sql
 from src.tools.ssrf_image_proxy import SSRFSecurityError, canonicalize_https_url
+from src.orchestrator.trace_events import emit_custom_event, emit_trace_log, redact_secrets
+
 
 
 logger = logging.getLogger("finops.hooks")
-
-
-def _emit_tool_log(stage: str, message: str) -> None:
-    logger.info("[%s] %s", stage, message)
-    try:
-        writer = get_stream_writer()
-        writer({"event": "trace_log", "data": {"stage": stage, "message": message}})
-    except Exception:
-        pass
-
 
 HOST_BRANCH_RBAC: dict[str, frozenset[str]] = {
     "sql_analyst": frozenset(
@@ -43,6 +35,9 @@ HOST_BRANCH_RBAC: dict[str, frozenset[str]] = {
             "read_skill_reference",
             "mcp_sec_companyfacts",
             "mcp_sec_submissions",
+            "mcp_market_resolve_entities",
+            "mcp_market_fetch_financials",
+            "mcp_market_fetch_prices",
             "mcp_tavily_finance_search",
             "proxy_validate_image",
         }
@@ -54,17 +49,32 @@ HOST_BRANCH_RBAC: dict[str, frozenset[str]] = {
             "calc_saas_kpis",
             "calc_variance_bridge",
             "build_validated_plotly_spec",
+            "aggregate_dataset",
+            "build_generic_plotly_chart",
         }
     ),
 }
 
+
+def _extract_tool_output(result: ToolMessage | Command) -> tuple[str, Any]:
+    """Return (status, full_untruncated_output) from a ToolNode result."""
+    if isinstance(result, ToolMessage):
+        status = getattr(result, "status", None) or "success"
+        raw = result.content
+        if isinstance(raw, str):
+            try:
+                return status, json.loads(raw)
+            except json.JSONDecodeError:
+                return status, raw
+        return status, raw
+    return "success", str(result)
 
 def compact_langchain_messages_preserving_skills(
     messages: list[AnyMessage],
     *,
     max_unpinned: int = 8,
 ) -> list[AnyMessage]:
-    """Pin active SKILL.md messages against conversation summarization/compaction."""
+    """Pin active SKILL.md messages against compaction without orphaning tool-call/result pairs."""
     if len(messages) <= max_unpinned:
         return list(messages)
 
@@ -76,8 +86,16 @@ def compact_langchain_messages_preserving_skills(
         else:
             unpinned.append(msg)
 
-    kept_tail = unpinned[-max_unpinned:]
-    dropped_count = max(0, len(unpinned) - len(kept_tail))
+    if len(unpinned) <= max_unpinned:
+        return [*pinned, *unpinned]
+
+    start_idx = len(unpinned) - max_unpinned
+    # Walk backwards if the cut lands on a ToolMessage so we include its parent AIMessage(tool_calls)
+    while start_idx > 0 and isinstance(unpinned[start_idx], ToolMessage):
+        start_idx -= 1
+
+    kept_tail = unpinned[start_idx:]
+    dropped_count = start_idx
     if dropped_count == 0:
         return [*pinned, *kept_tail]
 
@@ -91,7 +109,7 @@ def compact_langchain_messages_preserving_skills(
 def make_awrap_tool_call(
     *,
     branch_scope: str,
-    max_tool_calls: int = 10,
+    max_tool_calls: int = 16,
 ) -> Callable[[ToolCallRequest, Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]]], Awaitable[ToolMessage | Command]]:
     """Create a LangGraph ToolNode awrap_tool_call hook enforcing deterministic boundaries.
 
@@ -112,56 +130,71 @@ def make_awrap_tool_call(
         tool_id = call.get("id") or "call_unknown"
         args = dict(call.get("args") or {})
         state = request.state if isinstance(request.state, dict) else {}
+        prior_calls = sum(len(getattr(m, "tool_calls", []) or []) for m in state.get("messages", []))
 
-        host_allowed = HOST_BRANCH_RBAC.get(branch_scope, frozenset())
-        if tool_name not in host_allowed:
+        def _blocked(guard: str, error_type: str, reason: str) -> ToolMessage:
+            err_payload = {"error": reason, "error_type": error_type}
+            emit_trace_log(
+                f"guard:{guard}",
+                f"BLOCKED {tool_name}: {reason}",
+                level="security",
+                details={"guard": guard, "branch": branch_scope, "tool": tool_name, "args": args, "output": err_payload},
+            )
+            emit_custom_event(
+                "guardrail_blocked",
+                {"guard": guard, "branch": branch_scope, "tool": tool_name, "reason": reason, "args": args, "output": err_payload},
+            )
+            emit_custom_event(
+                "tool_call",
+                {
+                    "branch": branch_scope,
+                    "tool": tool_name,
+                    "tool_call_id": tool_id,
+                    "call_index": prior_calls,
+                    "status": "blocked",
+                    "duration_ms": 0.0,
+                    "args": args,
+                    "output": err_payload,
+                },
+            )
             return ToolMessage(
-                content=json.dumps(
-                    {
-                        "error": f"RBAC blocked tool '{tool_name}' on branch '{branch_scope}'",
-                        "error_type": "BranchRBACDenied",
-                    }
-                ),
+                content=json.dumps(err_payload),
                 name=tool_name,
                 tool_call_id=tool_id,
                 status="error",
             )
 
-        # If a skill has been activated, enforce intersection (Markdown can narrow, never escalate)
+        host_allowed = HOST_BRANCH_RBAC.get(branch_scope, frozenset())
+        if tool_name not in host_allowed:
+            return _blocked(
+                "HOST_BRANCH_RBAC",
+                "BranchRBACDenied",
+                f"RBAC blocked tool '{tool_name}' on branch '{branch_scope}'",
+            )
+
         activated_tools = state.get("effective_tools")
         if activated_tools and tool_name not in {"activate_skill", "read_skill_reference"}:
             allowed_intersection = host_allowed.intersection(set(activated_tools))
             if tool_name not in allowed_intersection:
-                return ToolMessage(
-                    content=json.dumps(
-                        {
-                            "error": f"Tool '{tool_name}' is outside skill/host intersection {sorted(allowed_intersection)}",
-                            "error_type": "SkillToolScopeDenied",
-                        }
-                    ),
-                    name=tool_name,
-                    tool_call_id=tool_id,
-                    status="error",
+                return _blocked(
+                    "SkillToolScope",
+                    "SkillToolScopeDenied",
+                    f"Tool '{tool_name}' is outside skill/host intersection {sorted(allowed_intersection)}",
                 )
 
-        prior_calls = sum(
-            len(getattr(m, "tool_calls", []) or [])
-            for m in state.get("messages", [])
-        )
         if prior_calls > max_tool_calls:
-            return ToolMessage(
-                content=json.dumps(
-                    {
-                        "error": f"Per-branch tool call cap ({max_tool_calls}) exceeded",
-                        "error_type": "ToolStepCapExceeded",
-                    }
-                ),
-                name=tool_name,
-                tool_call_id=tool_id,
-                status="error",
+            return _blocked(
+                "ToolStepCap",
+                "ToolStepCapExceeded",
+                f"Per-branch tool call cap ({max_tool_calls}) exceeded",
             )
 
-        _emit_tool_log(f"tool:{branch_scope}", f"Invoking {tool_name} (prior_calls={prior_calls})")
+        emit_trace_log(
+            f"tool:{branch_scope}",
+            f"Invoking {tool_name}",
+            level="info",
+            details={"tool": tool_name, "tool_call_id": tool_id, "call_index": prior_calls, "args": args},
+        )
 
         if tool_name == "mcp_pg_execute_readonly_sql":
             raw_sql = str(args.get("sql", ""))
@@ -173,14 +206,13 @@ def make_awrap_tool_call(
                     max_limit=500,
                 )
             except SQLSecurityError as exc:
-                _emit_tool_log("sql_ast_guard", f"BLOCKED: {exc}")
-                return ToolMessage(
-                    content=json.dumps({"error": str(exc), "error_type": "SQLSecurityError"}),
-                    name=tool_name,
-                    tool_call_id=tool_id,
-                    status="error",
-                )
-            _emit_tool_log("sql_ast_guard", "AST validated read-only SQL (LIMIT <= 500)")
+                return _blocked("sqlglot_AST", "SQLSecurityError", str(exc))
+            emit_trace_log(
+                "sql_ast_guard",
+                "AST validated read-only SQL (LIMIT <= 500)",
+                level="security",
+                details={"raw_sql": raw_sql, "normalized_sql": normalized_sql},
+            )
             args["sql"] = normalized_sql
             request = ToolCallRequest(
                 tool_call={**call, "args": args},
@@ -193,7 +225,13 @@ def make_awrap_tool_call(
             raw_url = str(args.get("image_url", ""))
             if raw_url and raw_url != "offline://sample_ir_visual":
                 try:
-                    canonical, _, _ = canonicalize_https_url(raw_url)
+                    canonical, host, _ = canonicalize_https_url(raw_url)
+                    emit_trace_log(
+                        "ssrf_proxy",
+                        f"Canonicalized HTTPS:443 image host '{host}'",
+                        level="security",
+                        details={"raw_url": raw_url, "canonical_url": canonical, "host": host},
+                    )
                     args["image_url"] = canonical
                     request = ToolCallRequest(
                         tool_call={**call, "args": args},
@@ -202,18 +240,61 @@ def make_awrap_tool_call(
                         runtime=request.runtime,
                     )
                 except SSRFSecurityError as exc:
-                    _emit_tool_log("ssrf_proxy", f"BLOCKED: {exc}")
-                    return ToolMessage(
-                        content=json.dumps({"error": str(exc), "error_type": "SSRFSecurityError"}),
-                        name=tool_name,
-                        tool_call_id=tool_id,
-                        status="error",
-                    )
+                    return _blocked("SSRFProxy", "SSRFSecurityError", str(exc))
 
         t0 = time.perf_counter()
-        result = await execute(request)
+        try:
+            result = await execute(request)
+        except (ValueError, KeyError, PermissionError) as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            err_payload = {"error": str(exc), "error_type": type(exc).__name__}
+            emit_custom_event(
+                "tool_call",
+                {
+                    "branch": branch_scope,
+                    "tool": tool_name,
+                    "tool_call_id": tool_id,
+                    "call_index": prior_calls,
+                    "status": "error",
+                    "duration_ms": round(elapsed_ms, 1),
+                    "args": args,
+                    "output": err_payload,
+                },
+            )
+            emit_trace_log(
+                f"tool:{branch_scope}",
+                f"Recoverable error in {tool_name}: {exc}",
+                level="error",
+                duration_ms=elapsed_ms,
+                details={"tool": tool_name, "tool_call_id": tool_id, "args": args, "output": err_payload},
+            )
+            return ToolMessage(
+                content=json.dumps(err_payload),
+                name=tool_name,
+                tool_call_id=tool_id,
+                status="error",
+            )
+
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        _emit_tool_log(f"tool:{branch_scope}", f"Completed {tool_name} in {elapsed_ms:.1f}ms")
+        status, full_output = _extract_tool_output(result)
+        tool_event_payload = {
+            "branch": branch_scope,
+            "tool": tool_name,
+            "tool_call_id": tool_id,
+            "call_index": prior_calls,
+            "status": status,
+            "duration_ms": round(elapsed_ms, 1),
+            "args": redact_secrets(args),
+            "output": redact_secrets(full_output),
+        }
+        emit_custom_event("tool_call", tool_event_payload)
+        emit_trace_log(
+            f"tool:{branch_scope}",
+            f"Completed {tool_name}",
+            level="error" if status == "error" else "success",
+            duration_ms=elapsed_ms,
+            details=tool_event_payload,
+        )
         return result
 
     return awrap_tool_call

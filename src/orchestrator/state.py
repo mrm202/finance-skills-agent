@@ -66,6 +66,7 @@ class FinanceState(TypedDict):
     # Fan-in synthesis artifacts
     kpi_summary: dict[str, Any] | None
     chart_spec: dict[str, Any] | None
+    chart_specs: list[dict[str, Any]]
     draft_narrative: str
     final_narrative: str
     audit_report: dict[str, Any] | None

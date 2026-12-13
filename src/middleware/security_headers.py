@@ -32,8 +32,20 @@ class SlidingWindowRateLimiter:
         return True, 0
 
 
+def _extract_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        first_ip = xff.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    x_real = request.headers.get("x-real-ip")
+    if x_real and x_real.strip():
+        return x_real.strip()
+    return request.client.host if request.client else "unknown"
+
+
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Attach strict HTTP security headers, request IDs, and rate-limit protection."""
+    """Attach strict HTTP security headers, request IDs, and proxy-aware rate-limit protection."""
 
     def __init__(self, app, *, rate_limiter: SlidingWindowRateLimiter | None = None) -> None:
         super().__init__(app)
@@ -41,7 +53,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
-        client_ip = request.client.host if request.client else "unknown"
+        client_ip = _extract_client_ip(request)
 
         if request.url.path.startswith("/api/v1/analyze"):
             allowed, retry_after = self.rate_limiter.allow(client_ip)
@@ -59,6 +71,9 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        )
         if request.url.path.startswith("/api/v1/analyze") or request.url.path.startswith("/api/v1/audit"):
             response.headers["Cache-Control"] = "no-store"
         return response
