@@ -7,8 +7,8 @@
       "includeFiles": "{backend/skills/**,backend/skills.lock.json}"
     }
   },
-  "buildCommand": "npm --prefix frontend ci && npm --prefix frontend run build",
-  "outputDirectory": "frontend/.next",
+  "buildCommand": "npm --prefix frontend ci && npm --prefix frontend run build && rm -rf .next && cp -R frontend/.next .next",
+  "outputDirectory": ".next",
   "rewrites": [
     {
       "source": "/api/:path*",
