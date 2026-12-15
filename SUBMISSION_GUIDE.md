@@ -65,6 +65,7 @@ Damco's Track A sample questions:
 - Agent/configuration disclosure: [`.agents/README.md`](./.agents/README.md)
 - AI tools, models, workflow, and human corrections: [`AI_USAGE.md`](./AI_USAGE.md)
 - Sanitized key-session history: [`docs/ai-session-history.md`](./docs/ai-session-history.md)
+- Development workflow and bug-fix/testing harnesses: [`docs/development-process.md`](./docs/development-process.md)
 - MCP/server/tool disclosure: [`AI_USAGE.md`](./AI_USAGE.md)
 - Unsquashed commit history: kept as individual commits with Copilot co-author trailers.
 - CI/CD: [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)

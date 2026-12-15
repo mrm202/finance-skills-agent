@@ -37,6 +37,7 @@
 - Added SQLite prefix rewriting and expanded OWASP red-team coverage.
 - Added Playwright smoke tests and GitHub Actions quality gates.
 - Rotated or avoided exposing local API credentials in source control.
+- Documented development workflow, bug-fix evidence, testing harnesses, and deployment gates in [`docs/development-process.md`](./docs/development-process.md).
 
 ## Verification evidence
 
