@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "version": 2,
   "functions": {
-    "backend/api/index.py": {
+    "api/index.py": {
       "maxDuration": 60,
       "includeFiles": "{backend/skills/**,backend/skills.lock.json}"
     }
@@ -12,7 +12,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "/backend/api/index"
+      "destination": "/api/index"
     }
   ]
 }
