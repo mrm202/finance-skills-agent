@@ -36,9 +36,9 @@ Best,
    - Hit `POST /api/v1/analyze` on a blended Q3 internal ARR + Datadog 10-K/10-Q + Waterfall + Verified Visual query, then show HITL pause/resume (`require_hitl=true` -> `/api/v1/analyze/resume`) and the WORM audit ledger (`/api/v1/audit/...`).
    - Trigger live failure cases: writable-CTE SQL deletion blocked by `sqlglot`, 1-byte `SKILL.md` tamper blocked by `skills.lock.json`, and `169.254.169.254` / NAT64 SSRF blocked.
 3. **5:00 – 8:00 | Architecture & Code Choices:**
-   - Walk through `skills/` + `src/middleware/skill_loader.py` (SHA-256 + host RBAC intersection).
-   - Walk through `src/orchestrator/state.py` + `graph.py` (LangGraph `Send()` isolation + `merge_by_branch_id` reducers + `durability="sync"`).
-   - Walk through `src/tools/plotly_builder.py` (declarative Pydantic JSON vs. `exec()`).
+   - Walk through `backend/skills/` + `backend/src/middleware/skill_loader.py` (SHA-256 + host RBAC intersection).
+   - Walk through `backend/src/orchestrator/state.py` + `backend/src/orchestrator/graph.py` (LangGraph `Send()` isolation + `merge_by_branch_id` reducers + `durability="sync"`).
+   - Walk through `backend/src/tools/plotly_builder.py` (declarative Pydantic JSON vs. `exec()`).
 4. **8:00 – 9:00 | What's Broken / Intentionally Deferred:**
    - Trade-offs: progressive disclosure adds discovery turns; probabilistic skill adherence still requires deterministic host checks (`@after_model` + `sql_ast_guard`); and Phase 2 scale infra (`PgBouncer`, Redis distributed locks, Firecracker microVMs for ad-hoc DCF, remote SEP-2640) is intentionally deferred per `docs/adr/`.
 
@@ -48,7 +48,7 @@ Best,
 
 Damco's Track A sample questions:
 - **"Can you add a small feature while sharing your screen?"**
-  - *Be ready to:* Add a new deterministic metric to `src/tools/saas_kpis.py` (e.g., LTV:CAC), add a new allowlisted semantic view to `src/middleware/sql_ast_guard.py`, or add a new chart type (`line` / `grouped_bar` test) and immediately verify via `pytest`.
+  - *Be ready to:* Add a new deterministic metric to `backend/src/tools/saas_kpis.py` (e.g., LTV:CAC), add a new allowlisted semantic view to `backend/src/middleware/sql_ast_guard.py`, or add a new chart type (`line` / `grouped_bar` test) and immediately verify via `pytest`.
 - **"Why did you use X here instead of Y?"**
   - *Local SHA-256 skills vs. SEP-2640 / marketplace:* Zero supply-chain/network risk, atomic CI lockfile verification, and host RBAC intersection (`ADR-001`).
   - *Declarative Plotly JSON vs. `exec()` sandbox:* Eliminates arbitrary code execution (OWASP ASI05) and keeps values 100% bound to `dataset_ref_id` (`ADR-002`).

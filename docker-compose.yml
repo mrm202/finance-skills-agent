@@ -15,11 +15,13 @@ services:
 
   backend:
     build:
-      context: .
-      dockerfile: Dockerfile.backend
+      context: ./backend
+      dockerfile: Dockerfile
     environment:
       APP_ENV: production
       APP_SECRET_KEY: change-me-in-production-32-bytes-minimum
+      SKILLS_DIR: /app/skills
+      SKILLS_LOCK_PATH: /app/skills.lock.json
       SEC_EDGAR_USER_AGENT: DamcoFinanceAudit/1.0 (finops-eng@example.com)
       MCP_ALLOWED_ORIGINS: http://localhost:3000,http://frontend:3000
     ports:
@@ -30,8 +32,8 @@ services:
 
   frontend:
     build:
-      context: .
-      dockerfile: Dockerfile.frontend
+      context: ./frontend
+      dockerfile: Dockerfile
     ports:
       - "3000:3000"
     depends_on:

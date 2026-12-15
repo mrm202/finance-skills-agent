@@ -12,7 +12,18 @@ from src.middleware.guardrails import (
     SessionGuardrailTracker,
     audit_draft_response,
     spotlight_untrusted_text,
+    verify_numeric_grounding,
 )
+
+
+def test_numeric_grounding_handles_currency_scaling_and_basis_point_deltas() -> None:
+    report = verify_numeric_grounding(
+        "Revenue was $13.72M and gross margin expanded 300 bps.",
+        [{"revenue": 13_720_000, "gross_margin_before": 42.0, "gross_margin_after": 45.0}],
+    )
+    assert report.total_claims == 2
+    assert report.passed is True
+    assert report.ungrounded_claims == []
 
 
 def test_ingress_allows_finance_terms_and_blocks_obfuscated_injection() -> None:

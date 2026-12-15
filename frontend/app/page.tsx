@@ -60,6 +60,7 @@ interface AuditRecord {
   validated_sql: string | null;
   guardrail_status: string;
   hitl_decision: string | null;
+  kpi_payload_json: string | null;
 }
 
 interface UIErrorState {
@@ -1094,6 +1095,24 @@ export default function HomePage() {
                         <code className="text-emerald-300">{rec.hitl_decision}</code>
                       </p>
                     )}
+                    {rec.kpi_payload_json && (() => {
+                      try {
+                        const payload = JSON.parse(rec.kpi_payload_json) as {
+                          numeric_grounding?: { ungrounded_claims?: Array<{ claim: string }> };
+                        };
+                        const ungrounded = payload.numeric_grounding?.ungrounded_claims ?? [];
+                        return ungrounded.length > 0 ? (
+                          <div className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5">
+                            <strong className="text-amber-300">Ungrounded claims:</strong>{" "}
+                            <span className="text-amber-100">
+                              {ungrounded.map((item) => item.claim).join(" · ")}
+                            </span>
+                          </div>
+                        ) : null;
+                      } catch {
+                        return null;
+                      }
+                    })()}
                   </div>
                 ))}
               </div>
