@@ -18,7 +18,11 @@ RUNTIME_DATA_DIR = Path("/tmp/finance-skills-agent") if IS_VERCEL else PROJECT_R
 class Settings(BaseSettings):
     """Typed runtime configuration loaded from environment or .env."""
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=(str(PROJECT_ROOT / ".env"), ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     app_env: str = "vercel" if IS_VERCEL else "development"
     app_secret_key: str = "dev-only-change-in-production-32bytes"
@@ -31,6 +35,7 @@ class Settings(BaseSettings):
     dataset_db_path: Path = Field(default=RUNTIME_DATA_DIR / "datasets_cache.db")
     image_cache_db_path: Path = Field(default=RUNTIME_DATA_DIR / "images_cache.db")
     market_cache_db_path: Path = Field(default=RUNTIME_DATA_DIR / "market_cache.db")
+    chat_history_db_path: Path = Field(default=RUNTIME_DATA_DIR / "chat_history.db")
     market_cache_ttl_seconds: int = 900
 
     database_url: str | None = None

@@ -56,6 +56,7 @@ export interface StreamEventItem {
   summary: string;
   durationMs?: number;
   status?: string;
+  turnNumber?: number;
   data?: Record<string, unknown>;
 }
 
@@ -69,7 +70,19 @@ export interface TraceLogItem {
   level: LogLevel;
   message: string;
   durationMs?: number;
+  turnNumber?: number;
   details?: Record<string, unknown>;
+}
+
+export interface ClarificationOption {
+  label: string;
+  reply: string;
+}
+
+export interface ClarificationQuestion {
+  id: string;
+  question: string;
+  options: ClarificationOption[];
 }
 
 export interface RunTelemetry {
@@ -77,10 +90,15 @@ export interface RunTelemetry {
   threadId?: string;
   ingressLatencyMs?: number;
   serverElapsedMs?: number;
+  baseElapsedMs?: number;
   startedAtMs?: number;
   selectedBranches: string[];
   completedBranches: string[];
   llmMode?: string;
+  resolvedSymbols?: string[];
+  currencies?: string[];
+  clarificationAsked?: boolean;
+  clarificationQuestions?: ClarificationQuestion[];
 }
 
 interface ExecutionTracePanelProps {
@@ -399,9 +417,13 @@ export function ExecutionTracePanel({
   const logContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!running || !telemetry.startedAtMs) return;
+    if (!running || !telemetry.startedAtMs) {
+      setLiveElapsedMs(0);
+      return;
+    }
+    setLiveElapsedMs(Math.max(0, Date.now() - telemetry.startedAtMs));
     const id = window.setInterval(() => {
-      setLiveElapsedMs(Date.now() - telemetry.startedAtMs!);
+      setLiveElapsedMs(Math.max(0, Date.now() - telemetry.startedAtMs!));
     }, 100);
     return () => window.clearInterval(id);
   }, [running, telemetry.startedAtMs]);
@@ -497,7 +519,9 @@ export function ExecutionTracePanel({
     URL.revokeObjectURL(url);
   }
 
-  const displayedElapsed = telemetry.serverElapsedMs ?? (running ? liveElapsedMs : 0);
+  const displayedElapsed =
+    telemetry.serverElapsedMs ??
+    (running ? (telemetry.baseElapsedMs ?? 0) + liveElapsedMs : (telemetry.baseElapsedMs ?? 0));
 
   return (
     <>
@@ -754,6 +778,11 @@ export function ExecutionTracePanel({
                               >
                                 {badge.text}
                               </span>
+                              {log.turnNumber !== undefined && (
+                                <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1 py-0 text-[9px] font-semibold text-sky-300">
+                                  T{log.turnNumber}
+                                </span>
+                              )}
                               <span className="text-[10.5px] font-semibold text-emerald-400">
                                 [{log.stage}]
                               </span>
@@ -856,6 +885,11 @@ export function ExecutionTracePanel({
                       <div className="flex items-start justify-between gap-2">
                         <span className="flex items-center gap-1.5 font-semibold text-slate-100">
                           <Icon className={`h-3.5 w-3.5 shrink-0 ${meta.iconCls}`} />
+                          {ev.turnNumber !== undefined && (
+                            <span className="rounded border border-sky-500/30 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-sky-300">
+                              T{ev.turnNumber}
+                            </span>
+                          )}
                           <span className="break-words">{ev.label}</span>
                         </span>
                         <div className="flex shrink-0 items-center gap-1.5">

@@ -268,6 +268,7 @@ class SQLBranchState(TypedDict):
     trace_id: str
     thread_id: str
     user_id: str
+    prior_turns: list[dict[str, Any]]
     messages: Annotated[list[AnyMessage], add_messages]
     effective_tools: list[str]
     skill_audit: dict[str, Any]
@@ -293,6 +294,7 @@ class WebBranchState(TypedDict):
     trace_id: str
     thread_id: str
     user_id: str
+    prior_turns: list[dict[str, Any]]
     messages: Annotated[list[AnyMessage], add_messages]
     effective_tools: list[str]
     skill_audit: dict[str, Any]
@@ -452,6 +454,12 @@ def build_sql_analyst_subgraph(
     async def enter_node(state: SQLBranchState) -> dict[str, Any]:
         tier1 = registry.get_tier1_index("sql_analyst")
         quarters = state.get("fiscal_quarters") or [state["fiscal_quarter"]]
+        prior_turns = state.get("prior_turns") or []
+        prior_ctx = (
+            f"\nPRIOR_CONVERSATION_CONTEXT={json.dumps([{'query': t.get('query'), 'fiscal_quarter': t.get('fiscal_quarter')} for t in prior_turns[-3:]])}"
+            if prior_turns
+            else ""
+        )
         sys_msg = SystemMessage(
             content=(
                 "You are Branch 1 (Text2SQL Analyst). Execute these steps:\n"
@@ -465,7 +473,7 @@ def build_sql_analyst_subgraph(
                 "4. Once all needed SQL queries succeed, briefly summarize the datasets retrieved.\n"
                 f"FISCAL_QUARTER={state['fiscal_quarter']}\n"
                 f"TARGET_QUARTERS={json.dumps(quarters)}\n"
-                f"Tier1Skills={json.dumps(tier1)}"
+                f"Tier1Skills={json.dumps(tier1)}{prior_ctx}"
             ),
             additional_kwargs={"pinned_skill": True},
         )
@@ -826,10 +834,10 @@ def build_web_researcher_subgraph(
     async def proxy_validate_image(
         image_url: str,
         caption: str = "",
-        entity_name: str = "Datadog, Inc.",
-        ticker: str = "DDOG",
+        entity_name: str = "",
+        ticker: str = "UNKNOWN",
         quarters_json: str = "[]",
-        accession: str = "0001561550-26-000018",
+        accession: str = "",
         cik: str = "",
     ) -> str:
         """Validate and proxy an external visual URL behind an SSRF-safe opaque endpoint."""
@@ -926,10 +934,10 @@ def build_web_researcher_subgraph(
             )
         if "proxy_validate_image" not in done:
             sec_payload = extract_tool_payload(messages, "mcp_sec_companyfacts") or {}
-            entity = sec_payload.get("entity_name") or "Datadog, Inc."
-            ticker = sec_payload.get("ticker") or "DDOG"
+            entity = sec_payload.get("entity_name") or ""
+            ticker = sec_payload.get("ticker") or "UNKNOWN"
             quarters = sec_payload.get("quarters") or []
-            accs = sec_payload.get("accession_numbers") or ["0001561550-26-000018"]
+            accs = sec_payload.get("accession_numbers") or []
             return AIMessage(
                 content="",
                 tool_calls=[
@@ -937,11 +945,11 @@ def build_web_researcher_subgraph(
                         "proxy_validate_image",
                         {
                             "image_url": "offline://sample_ir_visual",
-                            "caption": f"{entity} Quarterly Revenue Trend Visual (Proxied)",
+                            "caption": f"{entity or ticker} Quarterly Revenue Trend Visual (Proxied)",
                             "entity_name": entity,
                             "ticker": ticker,
                             "quarters_json": json.dumps(quarters),
-                            "accession": accs[-1],
+                            "accession": accs[-1] if accs else "",
                         },
                     )
                 ],
@@ -964,6 +972,35 @@ def build_web_researcher_subgraph(
     async def enter_node(state: WebBranchState) -> dict[str, Any]:
         tier1 = registry.get_tier1_index("web_researcher")
         cik = state.get("cik")
+        prior_turns = state.get("prior_turns") or []
+        prior_symbols: list[str] = []
+        prior_currencies: list[str] = []
+        for t in prior_turns[-3:]:
+            for s in t.get("resolved_symbols") or []:
+                sym = str(s).strip()
+                if sym and sym not in prior_symbols:
+                    prior_symbols.append(sym)
+            for c in t.get("currencies") or []:
+                ccy = str(c).strip()
+                if ccy and ccy not in prior_currencies:
+                    prior_currencies.append(ccy)
+        clarified_origin = (
+            str(prior_turns[-1].get("query") or "")
+            if prior_turns and prior_turns[-1].get("clarification_asked")
+            else ""
+        )
+        prior_ctx_parts: list[str] = []
+        if prior_turns:
+            prior_ctx_parts.append(
+                f"PRIOR_CONVERSATION_CONTEXT={json.dumps([{'query': t.get('query'), 'entities': t.get('external_entities'), 'symbols': t.get('resolved_symbols') or [], 'currencies': t.get('currencies') or []} for t in prior_turns[-3:]])}"
+            )
+        if prior_symbols:
+            prior_ctx_parts.append(f"PRIOR_RESOLVED_SYMBOLS={json.dumps(prior_symbols)}")
+        if prior_currencies:
+            prior_ctx_parts.append(f"PRIOR_CURRENCIES={json.dumps(prior_currencies)}")
+        if clarified_origin:
+            prior_ctx_parts.append(f"USER_CLARIFIED_ORIGIN={json.dumps(clarified_origin)}")
+        prior_ctx = ("\n" + "\n".join(prior_ctx_parts)) if prior_ctx_parts else ""
         if cik:
             instructions = (
                 "You are Branch 2 (SEC & Visual Research). Execute these steps:\n"
@@ -971,7 +1008,7 @@ def build_web_researcher_subgraph(
                 f"2. Call mcp_sec_companyfacts(cik='{cik}', live={str(sec_live_mode).lower()}).\n"
                 f"3. Call proxy_validate_image(image_url='offline://sample_ir_visual', cik='{cik}').\n"
                 "4. Once done, reply briefly that SEC & visual retrieval is complete.\n"
-                f"TARGET_CIK={cik}\nUSER_QUERY={state['query']}\nTier1Skills={json.dumps(tier1)}"
+                f"TARGET_CIK={cik}\nUSER_QUERY={state['query']}\nTier1Skills={json.dumps(tier1)}{prior_ctx}"
             )
         else:
             instructions = (
@@ -981,13 +1018,14 @@ def build_web_researcher_subgraph(
                 "   - For named company/companies (e.g. 'Cupid Ltd', 'Reliance Industries', 'NVIDIA'), call mode='search' with the company name (and region='in' / exchange='NSI' if Indian/NSE context).\n"
                 "   - For market baskets or cohorts (e.g. 'Top 10 NSE companies', 'Indian midcap stocks', 'US smallcap tech'), call mode='screen' with appropriate region ('in' for India, 'us' for US), exchange ('NSI' for NSE, 'BSE' for BSE), market_cap_tier ('large'|'mid'|'small'|'any'), optional sector, and limit (max 15).\n"
                 "   - If mode='screen' returns fewer entities than requested, call mcp_tavily_finance_search to identify the company names, then resolve ALL of them in ONE batch call: mcp_market_resolve_entities(queries=[...], mode='search', region='in', exchange='NSI', limit=10) instead of one-by-one calls.\n"
-                "3. Once you have verified ticker symbols:\n"
-                "   - Call mcp_market_fetch_financials(symbols=[...], period='quarterly'|'annual', limit=6) whenever revenue, profit, net income, EBITDA, debt, cash flow, margins, or quarterly/annual results are requested.\n"
-                "   - Call mcp_market_fetch_prices(symbols=[...], range_str='1y', interval='1wk') whenever stock trends, price performance, or returns are requested.\n"
+                "3. Strict Symbol & Metric Continuity + Tool Calls:\n"
+                "   - If PRIOR_RESOLVED_SYMBOLS is non-empty and the follow-up refers to the same companies (e.g. momentum, share price, valuation, why, compare), REUSE those exact PRIOR_RESOLVED_SYMBOLS directly without switching exchanges or currency (NEVER flip `.NS` <-> US ADR `HDB`/`IBN`).\n"
+                "   - Call mcp_market_fetch_financials(symbols=[...], period='quarterly'|'annual', limit=6) whenever revenue, profit, net income, EBITDA, debt, cash flow, margins, valuation, buy comparison, or quarterly/annual results are requested.\n"
+                "   - Call mcp_market_fetch_prices(symbols=[...], range_str='2y' if >4 quarters requested else '1y', interval='1wk') whenever stock trends, momentum, multi-quarter comparisons, price performance, returns, OR investment/buy comparisons are requested.\n"
                 "4. Optionally call mcp_tavily_finance_search with a disambiguated query (including exact company name + ticker) ONLY for qualitative news/catalysts or if ticker resolution fails.\n"
                 "5. Do NOT use 'offline://sample_ir_visual' and do NOT call mcp_sec_companyfacts unless analyzing a US SEC CIK.\n"
-                "6. Never mix homonyms across exchanges (e.g., RELIANCE.NS vs RS). When retrieval is complete, respond briefly summarizing which symbols and dataset_ref_ids were collected.\n"
-                f"TARGET_CIK=NONE\nUSER_QUERY={state['query']}\nTier1Skills={json.dumps(tier1)}"
+                "6. Never mix homonyms across exchanges (e.g., RELIANCE.NS vs RS, HDFCBANK.NS vs HDB) and preserve PRIOR_CURRENCIES across turns. When retrieval is complete, respond briefly summarizing which symbols and dataset_ref_ids were collected.\n"
+                f"TARGET_CIK=NONE\nUSER_QUERY={state['query']}\nTier1Skills={json.dumps(tier1)}{prior_ctx}"
             )
 
         sys_msg = SystemMessage(
@@ -1123,6 +1161,7 @@ class SynthesizerInput(TypedDict):
     dataset_refs: list[str]
     sec_accessions: list[str]
     allowed_proxy_paths: list[str]
+    prior_turns: list[dict[str, Any]]
 
 
 class SynthesizerState(SynthesizerInput):
@@ -1653,6 +1692,7 @@ def build_synthesizer_subgraph(
             "precomputed_kpi_summary": state.get("kpi_summary"),
             "sql_info": sql_info,
             "web_context": web_context,
+            "prior_turns": (state.get("prior_turns") or [])[-4:],
         }
 
         external_rules = (
@@ -1662,12 +1702,13 @@ def build_synthesizer_subgraph(
             "Wait for aggregate_dataset to return its new dataset_ref_id first, then call build_generic_plotly_chart using that exact returned dataset_ref_id in the NEXT turn.\n"
             "- Never pass a raw multi-period dataset_ref_id to build_generic_plotly_chart with x_col='company' or with y_cols (multi-metric) — every x_col value must be unique unless series_col is set.\n"
             "- Never fabricate missing quarters or mix currencies/entities. Always state exact currency units (e.g., INR Crores ₹ Cr vs USD Millions $M).\n"
-            "- Do NOT embed external Markdown image links and NEVER write raw JSON / Plotly JSON code blocks in your Markdown text — all charts MUST be created by calling build_generic_plotly_chart.\n"
+            "- Do NOT embed external Markdown image links, do NOT write literal placeholder tags like {chart_rendered_above}, and NEVER write raw JSON / Plotly JSON code blocks in your Markdown text — all charts render automatically via build_generic_plotly_chart.\n"
             "- If include_chart is true (or visuals/trends are requested), call build_generic_plotly_chart for EACH distinct metric/trend requested:\n"
             "- DATA COVERAGE TRANSPARENCY: If `errors` is non-empty, `len(companies) < len(requested_symbols)`, or `notice` / `period_coverage_warning` is present, explicitly report the exact coverage gap (which requested companies or quarters were unavailable) at the top of the briefing. Never silently reframe a partial dataset as the full requested cohort.\n"
-            "  * Side-by-side metric comparison per company (e.g. Revenue vs. Profit): Turn A — call aggregate_dataset(dataset_ref_id, group_by=['company'], metrics={'revenue': 'sum', 'net_income': 'sum'}, sort_by='revenue_sum', descending=True, common_periods_only=True). Turn B (after receiving <agg_ref>) — call build_generic_plotly_chart(dataset_ref_id=<agg_ref>, chart_type='grouped_bar', x_col='company', y_cols=['revenue_sum', 'net_income_sum'], title=...).\n""  * Combined totals over periods: Turn A — call aggregate_dataset(dataset_ref_id, group_by=['period'], metrics={'revenue': 'sum', 'net_income': 'sum'}). Turn B (after receiving <agg_ref>) — call build_generic_plotly_chart(dataset_ref_id=<agg_ref>, chart_type='bar_line_combo', x_col='period', y_col='<metric>_sum', title=...).\n"
-            "  * Multi-company quarterly trends (raw dataset OK because series_col disambiguates rows): chart_type='line' or 'grouped_bar', x_col='period', y_col='revenue'|'net_income'|'total_debt', series_col='company'.\n"
-            "  * Price trends: chart_type='area' (single stock) or 'line' with series_col='symbol' (multiple stocks, y_col='indexed_return_pct' or 'close'), x_col='date'.\n"
+            "  * APPLES-TO-APPLES RULE: If companies have unequal `periods_available` (e.g., 1 quarter vs 5 quarters), NEVER plot or cite raw multi-quarter `sum` totals side-by-side without `common_periods_only=True` — use quarterly average (`mean`) via `aggregate_dataset(..., metrics={'revenue': 'mean', 'net_income': 'mean'})` AND/OR plot quarterly time-series lines (`x_col='period', series_col='company'`). Always state each company's exact `periods_available` count.\n"
+            "  * Side-by-side metric comparison per company (e.g. Revenue vs. Profit): Turn A — call aggregate_dataset(dataset_ref_id, group_by=['company'], metrics={'revenue': 'mean', 'net_income': 'mean'}, sort_by='revenue_mean', descending=True) when period counts vary, OR metrics={'revenue': 'sum', 'net_income': 'sum'} with common_periods_only=True when sufficient common quarters exist. Turn B — call build_generic_plotly_chart(dataset_ref_id=<agg_ref>, chart_type='grouped_bar', x_col='company', y_cols=['revenue_mean', 'net_income_mean'] (or '_sum'), title=...).\n"
+            "  * Multi-company quarterly trends (REQUIRED when multi-quarter analysis or multiple visualizations are requested; raw dataset OK because series_col disambiguates rows): plot BOTH Revenue trend (chart_type='line', x_col='period', y_col='revenue', series_col='company') AND Net Income trend (chart_type='line', x_col='period', y_col='net_income', series_col='company').\n"
+            "  * MANDATORY SHARE PRICE & MOMENTUM COVERAGE: Whenever a `price_history` dataset_ref_id is present in `web_context.market_datasets`, you MUST include a Share Price & Momentum comparison table/section citing Latest Price, Period Return %, and 52-Week High/Low from `summaries` in native currency (e.g., ₹ INR vs $ USD), AND whenever `include_chart` is true (or comparison/trends/buy evaluation is asked), you MUST ALSO call `build_generic_plotly_chart` on that `price_history` dataset (`chart_type='area'` for 1 stock, `chart_type='line'` with `x_col='date'`, `y_col='indexed_return_pct'`, `series_col='symbol'` for multiple stocks). NEVER omit price/momentum data when `price_history` was fetched alongside `financial_statements`!\n"
             "- `latest_by_entity` only shows each company's latest period. Before citing historical quarters "
             "or building multi-quarter tables, call query_dataset(dataset_ref_id=..., filters=..., sort_by=...) "
             "or aggregate_dataset(...) so every number comes from full verified rows.\n"
@@ -1708,8 +1749,13 @@ def build_synthesizer_subgraph(
             )
 
         tier1 = registry.get_tier1_index("synthesizer")
+        followup_note = (
+            "\nMULTI-TURN FOLLOW-UP: If SYNTH_CTX.prior_turns is non-empty, address the user's current follow-up question directly with continuity from prior turns while keeping ALL numbers grounded strictly to current-turn verified tool outputs."
+            if state.get("prior_turns")
+            else ""
+        )
         sys_msg = SystemMessage(
-            content=f"{instructions}\nTier1Skills={json.dumps(tier1)}\nSYNTH_CTX={json.dumps(ctx_payload)}",
+            content=f"{instructions}{followup_note}\nTier1Skills={json.dumps(tier1)}\nSYNTH_CTX={json.dumps(ctx_payload)}",
             additional_kwargs={"pinned_skill": True},
         )
         return {"messages": [sys_msg, HumanMessage(content=state["query"])], "effective_tools": [], "audit_retries": 0}
@@ -1809,6 +1855,7 @@ def build_synthesizer_subgraph(
         last_msg = msgs[-1] if msgs else None
         if isinstance(last_msg, AIMessage) and not last_msg.tool_calls and str(last_msg.content).strip():
             prose, _ = strip_inline_plotly_json(str(last_msg.content).strip())
+            prose = re.sub(r"\{chart_rendered_above\}", "", prose, flags=re.IGNORECASE).strip()
             if prose and prose != "Executive synthesis tools completed.":
                 llm_prose = prose
                 if prose.startswith("#"):

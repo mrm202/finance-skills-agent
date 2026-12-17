@@ -24,6 +24,7 @@ from src.mcp_servers.web_search_server import create_web_search_mcp_app
 from src.middleware.guardrails import SessionGuardrailTracker, audit_draft_response
 from src.middleware.security_headers import SecurityHeadersMiddleware, SlidingWindowRateLimiter
 from src.middleware.sql_ast_guard import SQLSecurityError, validate_and_normalize_sql
+from src.orchestrator.chat_history import ChatHistoryStore, StreamHistoryCollector
 from src.orchestrator.graph import FinanceOrchestratorRuntime
 from src.orchestrator.persistence import (
     ThreadConcurrencyError,
@@ -78,8 +79,9 @@ def _build_initial_state(
     thread_id: str,
     req: AnalyzeRequest,
     sanitized_query: str,
+    prior_turns: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Construct the initial LangGraph FinanceState payload."""
+    """Construct the initial LangGraph FinanceState payload for a new turn."""
     return {
         "trace_id": trace_id,
         "thread_id": thread_id,
@@ -90,13 +92,13 @@ def _build_initial_state(
         "selected_branches": [],
         "include_chart": req.include_chart,
         "require_hitl": req.require_hitl,
-        "sql_results": {},
-        "web_findings": {},
-        "validated_images": {},
-        "skill_audit_events": {},
-        "dataset_refs": [],
-        "sec_accessions": [],
-        "allowed_proxy_paths": [],
+        "sql_results": {"__reset__": True},
+        "web_findings": {"__reset__": True},
+        "validated_images": {"__reset__": True},
+        "skill_audit_events": {"__reset__": True},
+        "dataset_refs": ["__RESET__"],
+        "sec_accessions": ["__RESET__"],
+        "allowed_proxy_paths": ["__RESET__"],
         "kpi_summary": None,
         "chart_spec": None,
         "chart_specs": [],
@@ -105,7 +107,8 @@ def _build_initial_state(
         "audit_report": None,
         "hitl_decision": None,
         "fiscal_quarters": [],
-        "external_entities": []
+        "external_entities": [],
+        "prior_turns": prior_turns or [],
     }
 
 
@@ -159,6 +162,10 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             app.state.graph = runtime.build_graph(checkpointer=checkpointer)
             app.state.guardrails = SessionGuardrailTracker()
             app.state.thread_mutex = ThreadMutexRegistry()
+            app.state.chat_history = ChatHistoryStore(
+                db_path=cfg.chat_history_db_path,
+                database_url=cfg.database_url,
+            )
             yield
 
     app = FastAPI(
@@ -249,14 +256,22 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=guard_res.reason)
 
         trace_id = uuid.uuid4().hex
+        prior_turns = app.state.chat_history.get_recent_turns_context(
+            tenant_id=req.tenant_id,
+            user_id=req.user_id,
+            session_id=req.session_id,
+            limit=4,
+        )
         initial_state = _build_initial_state(
             trace_id=trace_id,
             thread_id=thread_id,
             req=req,
             sanitized_query=guard_res.sanitized_text,
+            prior_turns=prior_turns,
         )
         config = {"configurable": {"thread_id": thread_id}}
         try:
+            t_start = time.perf_counter()
             async with app.state.thread_mutex.acquire(thread_id):
                 result = await app.state.graph.ainvoke(
                     initial_state,
@@ -266,23 +281,70 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         except ThreadConcurrencyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+        elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
+        interrupted = "__interrupt__" in result
+        interrupt_payload = (
+            [i.value for i in result.get("__interrupt__", [])] if interrupted else None
+        )
+        chart_specs = result.get("chart_specs") or (
+            [result["chart_spec"]] if result.get("chart_spec") else []
+        )
+        hitl_decision = result.get("hitl_decision")
+        run_status = "interrupted" if interrupted else (
+            "rejected"
+            if isinstance(hitl_decision, dict) and hitl_decision.get("approved") is False
+            else "completed"
+        )
+        app.state.chat_history.save_run(
+            trace_id=trace_id,
+            tenant_id=req.tenant_id,
+            user_id=req.user_id,
+            session_id=req.session_id,
+            query=guard_res.sanitized_text,
+            include_chart=req.include_chart,
+            require_hitl=req.require_hitl,
+            status=run_status,
+            llm_mode=app.state.runtime.llm_mode,
+            elapsed_ms=elapsed_ms,
+            interrupted=interrupted,
+            interrupt_payload=interrupt_payload[0] if interrupt_payload else None,
+            hitl_decision=hitl_decision,
+            kpi_summary=result.get("kpi_summary"),
+            chart_specs=chart_specs,
+            validated_images=result.get("validated_images"),
+            final_narrative=result.get("final_narrative"),
+            telemetry=app.state.chat_history.enrich_telemetry(
+                {
+                    "traceId": trace_id,
+                    "threadId": thread_id,
+                    "ingressLatencyMs": round(guard_res.latency_ms, 2),
+                    "serverElapsedMs": elapsed_ms,
+                    "fiscalQuarter": result.get("fiscal_quarter"),
+                    "externalEntities": result.get("external_entities") or [],
+                    "selectedBranches": result.get("selected_branches") or [],
+                    "completedBranches": [],
+                    "llmMode": app.state.runtime.llm_mode,
+                },
+                result,
+            ),
+        )
+
         return {
             "trace_id": trace_id,
             "thread_id": thread_id,
-            "interrupted": "__interrupt__" in result,
-            "interrupt_payload": (
-                [i.value for i in result.get("__interrupt__", [])] if "__interrupt__" in result else None
-            ),
+            "interrupted": interrupted,
+            "interrupt_payload": interrupt_payload,
             "final_narrative": result.get("final_narrative"),
             "kpi_summary": result.get("kpi_summary"),
             "chart_spec": result.get("chart_spec"),
-            "chart_specs": result.get("chart_specs") or [],
+            "chart_specs": chart_specs,
             "validated_images": result.get("validated_images"),
             "sql_results": result.get("sql_results"),
             "web_findings": result.get("web_findings"),
             "sec_accessions": result.get("sec_accessions"),
             "audit_report": result.get("audit_report"),
-            "hitl_decision": result.get("hitl_decision"),
+            "hitl_decision": hitl_decision,
+            "clarification_questions": result.get("clarification_questions") or [],
         }
 
     @app.post("/api/v1/analyze/resume", dependencies=[Depends(verify_api_auth)])
@@ -311,9 +373,18 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         decision = result.get("hitl_decision") or {}
+        approved = bool(decision.get("approved", False)) if isinstance(decision, dict) else bool(decision)
+        app.state.chat_history.update_hitl_resolution(
+            tenant_id=req.tenant_id,
+            user_id=req.user_id,
+            session_id=req.session_id,
+            approved=approved,
+            hitl_decision=decision,
+            final_narrative=result.get("final_narrative"),
+        )
         return {
             "thread_id": thread_id,
-            "approved": bool(decision.get("approved", False)) if isinstance(decision, dict) else bool(decision),
+            "approved": approved,
             "final_narrative": result.get("final_narrative"),
             "hitl_decision": decision,
         }
@@ -326,17 +397,36 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=guard_res.reason)
 
         trace_id = uuid.uuid4().hex
+        prior_turns = app.state.chat_history.get_recent_turns_context(
+            tenant_id=req.tenant_id,
+            user_id=req.user_id,
+            session_id=req.session_id,
+            limit=4,
+        )
         initial_state = _build_initial_state(
             trace_id=trace_id,
             thread_id=thread_id,
             req=req,
             sanitized_query=guard_res.sanitized_text,
+            prior_turns=prior_turns,
         )
         config = {"configurable": {"thread_id": thread_id}}
 
         async def event_generator() -> AsyncIterator[dict[str, str]]:
             t_start = time.perf_counter()
+            started_at = utc_now_iso()
             runtime: FinanceOrchestratorRuntime = app.state.runtime
+            collector = StreamHistoryCollector(
+                trace_id=trace_id,
+                thread_id=thread_id,
+                session_id=req.session_id,
+                query=guard_res.sanitized_text,
+                include_chart=req.include_chart,
+                require_hitl=req.require_hitl,
+                llm_mode=runtime.llm_mode,
+                ingress_latency_ms=guard_res.latency_ms,
+                started_at_iso=started_at,
+            )
             logger.info(
                 "[stream] Started trace=%s thread=%s query=%r",
                 trace_id[:12],
@@ -350,7 +440,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
                         "trace_id": trace_id,
                         "thread_id": thread_id,
                         "session_id": req.session_id,
-                        "started_at": utc_now_iso(),
+                        "started_at": started_at,
                         "ingress_latency_ms": round(guard_res.latency_ms, 2),
                         "llm_mode": runtime.llm_mode,
                         "persistence": "postgres" if cfg.database_url else "sqlite",
@@ -367,11 +457,72 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
                         version="v2",
                         durability="sync",
                     ):
+                        collector.observe_chunk(chunk)
                         if await request.is_disconnected():
                             logger.warning("[stream] Client disconnected trace=%s", trace_id[:12])
                             break
                         yield {"event": "langgraph", "data": json.dumps(chunk, default=str)}
                 elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
+                collector.mark_completed(elapsed_ms)
+
+                state_values: dict[str, Any] = {}
+                snapshot_interrupt: Any = None
+                try:
+                    snapshot = await app.state.graph.aget_state(config)
+                    state_values = dict(getattr(snapshot, "values", None) or {})
+                    for task in getattr(snapshot, "tasks", None) or []:
+                        task_interrupts = getattr(task, "interrupts", None) or []
+                        if task_interrupts:
+                            snapshot_interrupt = getattr(task_interrupts[0], "value", None)
+                            break
+                except Exception:
+                    pass
+
+                interrupt_payload = snapshot_interrupt or collector.interrupt_payload
+                interrupted = bool(interrupt_payload)
+                hitl_decision = state_values.get("hitl_decision")
+                run_status = (
+                    "interrupted"
+                    if interrupted
+                    else (
+                        "rejected"
+                        if isinstance(hitl_decision, dict) and hitl_decision.get("approved") is False
+                        else "completed"
+                    )
+                )
+                chart_specs = (
+                    state_values.get("chart_specs")
+                    or ([state_values["chart_spec"]] if state_values.get("chart_spec") else [])
+                    or collector.chart_specs
+                )
+                validated_images = collector.image_card or state_values.get("validated_images")
+                collector.telemetry = app.state.chat_history.enrich_telemetry(
+                    collector.telemetry,
+                    state_values,
+                )
+                app.state.chat_history.save_run(
+                    trace_id=trace_id,
+                    tenant_id=req.tenant_id,
+                    user_id=req.user_id,
+                    session_id=req.session_id,
+                    query=guard_res.sanitized_text,
+                    include_chart=req.include_chart,
+                    require_hitl=req.require_hitl,
+                    status=run_status,
+                    llm_mode=runtime.llm_mode,
+                    elapsed_ms=elapsed_ms,
+                    interrupted=interrupted,
+                    interrupt_payload=interrupt_payload,
+                    hitl_decision=hitl_decision,
+                    kpi_summary=state_values.get("kpi_summary"),
+                    chart_specs=chart_specs,
+                    validated_images=validated_images,
+                    final_narrative=state_values.get("final_narrative"),
+                    events=collector.events,
+                    trace_logs=collector.trace_logs,
+                    telemetry=collector.telemetry,
+                )
+
                 logger.info("[stream] Completed trace=%s in %.1fms", trace_id[:12], elapsed_ms)
                 yield {
                     "event": "done",
@@ -385,6 +536,27 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
                     ),
                 }
             except Exception as exc:
+                elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
+                collector.mark_error(str(exc))
+                try:
+                    app.state.chat_history.save_run(
+                        trace_id=trace_id,
+                        tenant_id=req.tenant_id,
+                        user_id=req.user_id,
+                        session_id=req.session_id,
+                        query=guard_res.sanitized_text,
+                        include_chart=req.include_chart,
+                        require_hitl=req.require_hitl,
+                        status="error",
+                        error_detail=str(exc),
+                        llm_mode=runtime.llm_mode,
+                        elapsed_ms=elapsed_ms,
+                        events=collector.events,
+                        trace_logs=collector.trace_logs,
+                        telemetry=collector.telemetry,
+                    )
+                except Exception:
+                    pass
                 logger.exception("[stream] Error trace=%s: %s", trace_id[:12], exc)
                 yield {"event": "error", "data": json.dumps({"detail": str(exc), "trace_id": trace_id})}
 
@@ -409,6 +581,43 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         thread_id = build_tenant_thread_id(tenant_id, user_id, session_id)
         records = app.state.runtime.audit_ledger.list_by_thread(thread_id)
         return {"thread_id": thread_id, "records": records}
+
+    @app.get("/api/v1/chats", dependencies=[Depends(verify_api_auth)])
+    async def list_chat_sessions(
+        tenant_id: str,
+        user_id: str,
+        limit: int = 50,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        sessions = app.state.chat_history.list_sessions(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            limit=limit,
+            search=search,
+        )
+        return {"sessions": sessions}
+
+    @app.get("/api/v1/chats/{tenant_id}/{user_id}/{session_id}", dependencies=[Depends(verify_api_auth)])
+    async def get_chat_session(tenant_id: str, user_id: str, session_id: str) -> dict[str, Any]:
+        detail = app.state.chat_history.get_session_detail(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            session_id=session_id,
+        )
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Chat session '{session_id}' not found")
+        return detail
+
+    @app.delete("/api/v1/chats/{tenant_id}/{user_id}/{session_id}", dependencies=[Depends(verify_api_auth)])
+    async def delete_chat_session(tenant_id: str, user_id: str, session_id: str) -> dict[str, Any]:
+        deleted = app.state.chat_history.delete_session(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            session_id=session_id,
+        )
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Chat session '{session_id}' not found")
+        return {"deleted": True, "session_id": session_id}
 
     @app.post("/api/v1/security/test-sql", dependencies=[Depends(verify_security_sandbox)])
     async def test_sql_guard(req: SQLProbeRequest) -> dict[str, Any]:

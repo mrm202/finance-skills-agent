@@ -121,6 +121,7 @@ class FinanceOrchestratorRuntime:
             plan = await aroute_finance_query(
                 state["query"],
                 require_hitl=state.get("require_hitl", False),
+                prior_turns=state.get("prior_turns"),
                 llm_api_key=self.llm_api_key,
                 llm_base_url=self.llm_base_url,
                 llm_model=self.llm_model,
@@ -128,6 +129,7 @@ class FinanceOrchestratorRuntime:
                 gateway=self.gateway,
             )
             include_chart = plan.include_chart or state.get("include_chart", False)
+            clarifications = list(plan.clarification_questions or [])
             plan_payload = {
                 "selected_branches": plan.selected_branches,
                 "fiscal_quarter": plan.fiscal_quarter,
@@ -137,11 +139,16 @@ class FinanceOrchestratorRuntime:
                 "include_chart": include_chart,
                 "require_hitl": plan.require_hitl,
                 "router_mode": plan.router_mode,
+                "clarification_needed": bool(clarifications),
             }
             emit_custom_event("route_planned", plan_payload)
             emit_trace_log(
                 "route",
-                f"Dispatched {len(plan.selected_branches)} branch(es): {', '.join(plan.selected_branches)}",
+                (
+                    f"Clarification needed ({len(clarifications)} question(s)) before running tools"
+                    if clarifications
+                    else f"Dispatched {len(plan.selected_branches)} branch(es): {', '.join(plan.selected_branches)}"
+                ),
                 level="info",
                 details=plan_payload,
             )
@@ -154,9 +161,12 @@ class FinanceOrchestratorRuntime:
                 "include_chart": include_chart,
                 "require_hitl": plan.require_hitl,
                 "chart_specs": [],
+                "clarification_questions": clarifications,
             }
 
-        def dispatch_branches(state: FinanceState) -> list[Send]:
+        def dispatch_branches(state: FinanceState) -> list[Send] | str:
+            if state.get("clarification_questions"):
+                return "clarify"
             sends: list[Send] = []
             for branch in state["selected_branches"]:
                 if branch == "kpi_branch":
@@ -172,9 +182,40 @@ class FinanceOrchestratorRuntime:
                     "trace_id": state["trace_id"],
                     "thread_id": state["thread_id"],
                     "user_id": state["user_id"],
+                    "prior_turns": state.get("prior_turns") or [],
                 }
                 sends.append(Send(branch, scoped))
             return sends
+
+        async def clarify_node(state: FinanceState) -> dict[str, Any]:
+            questions = list(state.get("clarification_questions") or [])
+            lines = [
+                "## Quick Clarification Needed Before Running Analysis",
+                "",
+                "To avoid falling back to unrelated data or guessing the wrong scope, exchange, or entities, please confirm:",
+                "",
+            ]
+            for idx, q_item in enumerate(questions, start=1):
+                lines.append(f"**{idx}. {q_item.get('question', '')}**")
+                for opt in q_item.get("options") or []:
+                    lines.append(f"- {opt.get('label', '')}")
+                lines.append("")
+            lines.append("*Click one of the quick-answer options below or reply in the follow-up box.*")
+            narrative = "\n".join(lines)
+            emit_custom_event(
+                "clarification_needed",
+                {"questions": questions, "narrative": narrative},
+            )
+            emit_trace_log(
+                "clarify",
+                f"Asked {len(questions)} clarifying question(s) instead of guessing",
+                level="info",
+                details={"questions": questions},
+            )
+            return {
+                "final_narrative": narrative,
+                "clarification_questions": questions,
+            }
 
         def route_after_sql(state: FinanceState) -> str:
             if "kpi_branch" in (state.get("selected_branches") or []):
@@ -300,6 +341,7 @@ class FinanceOrchestratorRuntime:
             return {"hitl_decision": decision}
 
         builder.add_node("route", route_node)
+        builder.add_node("clarify", clarify_node)
         builder.add_node("sql_branch", sql_subgraph)
         builder.add_node("web_branch", web_subgraph)
         builder.add_node("kpi_branch", kpi_branch_node)
@@ -307,7 +349,12 @@ class FinanceOrchestratorRuntime:
         builder.add_node("hitl_gate", hitl_gate_node)
 
         builder.add_edge(START, "route")
-        builder.add_conditional_edges("route", dispatch_branches, ["sql_branch", "web_branch"])
+        builder.add_conditional_edges(
+            "route",
+            dispatch_branches,
+            ["sql_branch", "web_branch", "clarify"],
+        )
+        builder.add_edge("clarify", END)
         builder.add_conditional_edges("sql_branch", route_after_sql, ["kpi_branch", "synthesize"])
         builder.add_edge("web_branch", "synthesize")
         builder.add_edge("kpi_branch", "synthesize")

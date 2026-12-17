@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
+import html as html_lib
 import json
 import math
 import re
@@ -277,25 +279,10 @@ async def _search_single_entity(
             break
 
     if not entities and (norm_exch or norm_region):
-        for item in quotes:
-            sym = str(item.get("symbol") or "").upper().strip()
-            if not sym or not VALID_SYMBOL_RE.match(sym):
-                continue
-            if str(item.get("quoteType") or "").upper() != "EQUITY":
-                continue
-            entities.append(
-                {
-                    "symbol": sym,
-                    "name": str(item.get("longname") or item.get("shortname") or sym),
-                    "exchange": str(item.get("exchDisp") or item.get("exchange") or ""),
-                    "exchange_code": str(item.get("exchange") or "").upper(),
-                    "quote_type": "EQUITY",
-                    "sector": item.get("sectorDisp") or item.get("sector") or None,
-                    "industry": item.get("industryDisp") or item.get("industry") or None,
-                }
-            )
-            if len(entities) >= limit:
-                break
+        return (
+            [],
+            f"No matching equity tickers found for '{clean_q}' on {norm_exch or norm_region}. Clarify ticker symbol or exchange.",
+        )
 
     return entities, None
 
@@ -668,6 +655,287 @@ async def _fetch_fx_rate(
     return None
 
 
+_MONTH_ABBR_TO_NUM = {
+    "jan": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "sep": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
+}
+
+
+def _parse_screener_period_header(raw_header: str, *, period: str = "quarterly") -> tuple[str, str] | None:
+    """Convert Screener header like 'Sep 2025' or 'Mar 2026' into normalized period keys."""
+    match = re.match(r"^\s*([A-Za-z]{3,9})\s+(20\d{2})\s*$", raw_header or "")
+    if not match:
+        return None
+    month = _MONTH_ABBR_TO_NUM.get(match.group(1)[:3].lower())
+    if not month:
+        return None
+    year = int(match.group(2))
+    last_day = calendar.monthrange(year, month)[1]
+    p_end = f"{year:04d}-{month:02d}-{last_day:02d}"
+    if period == "annual":
+        return f"FY{year}", p_end
+    quarter = ((month - 1) // 3) + 1
+    return f"{year}-Q{quarter}", p_end
+
+
+def _parse_screener_number(raw: str) -> float | None:
+    cleaned = (raw or "").replace(",", "").replace("%", "").strip()
+    if not cleaned or cleaned in ("-", "—", "NA", "N/A"):
+        return None
+    try:
+        val = float(cleaned)
+        return None if (math.isnan(val) or math.isinf(val)) else round(val, 2)
+    except ValueError:
+        return None
+
+
+def _parse_screener_section_table(
+    html_text: str,
+    *,
+    section_id: str,
+    label_map: dict[str, str],
+    period: str = "quarterly",
+) -> dict[str, dict[str, Any]]:
+    """Extract period -> metric dict from any Screener.in HTML table section."""
+    sec_match = re.search(
+        rf'<section\s+id=["\']{re.escape(section_id)}["\'].*?</section>',
+        html_text or "",
+        re.S | re.I,
+    )
+    if not sec_match:
+        return {}
+    block = sec_match.group(0)
+
+    raw_ths = [
+        re.sub(r"<[^>]+>", "", html_lib.unescape(th)).strip()
+        for th in re.findall(r"<th[^>]*>(.*?)</th>", block, re.S | re.I)
+    ]
+    if len(raw_ths) < 2:
+        return {}
+
+    col_periods: dict[int, tuple[str, str]] = {}
+    for idx, hdr in enumerate(raw_ths[1:], start=1):
+        parsed = _parse_screener_period_header(hdr, period=period)
+        if parsed is not None:
+            p_label, _ = parsed
+            # In annual tables, Screener sometimes appends a trailing 'Sep YYYY' H1 balance-sheet
+            # column alongside 'Mar YYYY'; never let H1 overwrite the full-year Mar fiscal column.
+            if period == "annual" and p_label in {v[0] for v in col_periods.values()} and not hdr.strip().lower().startswith("mar"):
+                continue
+            col_periods[idx] = parsed
+    if not col_periods:
+        return {}
+
+    out: dict[str, dict[str, Any]] = {
+        p_label: {"period": p_label, "period_end": p_end}
+        for p_label, p_end in col_periods.values()
+    }
+    seen_keys: set[str] = set()
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", block, re.S | re.I):
+        tds = [
+            re.sub(r"<[^>]+>", "", html_lib.unescape(td)).strip()
+            for td in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S | re.I)
+        ]
+        if len(tds) < 2:
+            continue
+        label = re.sub(r"[\+\s\xa0]+$", "", tds[0]).strip().lower()
+        key_name = label_map.get(label)
+        if not key_name or key_name in seen_keys:
+            continue
+        seen_keys.add(key_name)
+        for idx, (p_label, _) in col_periods.items():
+            if idx < len(tds):
+                val = _parse_screener_number(tds[idx])
+                if val is not None:
+                    out[p_label][key_name] = val
+    return out
+
+
+def parse_screener_statements_html(
+    html_text: str,
+    *,
+    symbol: str,
+    period: Literal["quarterly", "annual"] = "quarterly",
+    company: str | None = None,
+    sector: str | None = None,
+) -> list[dict[str, Any]]:
+    """Parse Screener.in P&L, balance sheet (debt), and cash flow (FCF) HTML tables into INR Crores rows."""
+    comp_name = company or symbol
+    h1_match = re.search(r"<h1[^>]*>(.*?)</h1>", html_text or "", re.S | re.I)
+    if h1_match and comp_name == symbol:
+        parsed_name = re.sub(r"<[^>]+>", "", html_lib.unescape(h1_match.group(1))).strip()
+        if parsed_name:
+            comp_name = parsed_name
+
+    pnl_labels = {
+        "sales": "revenue",
+        "revenue": "revenue",
+        "operating profit": "operating_profit",
+        "depreciation": "depreciation",
+        "net profit": "net_income",
+    }
+    bs_labels = {
+        "borrowings": "total_debt",
+        "borrowing": "total_debt",
+    }
+    cf_labels = {
+        "free cash flow": "free_cash_flow",
+    }
+
+    pnl_section = "profit-loss" if period == "annual" else "quarters"
+    pnl_map = _parse_screener_section_table(
+        html_text,
+        section_id=pnl_section,
+        label_map=pnl_labels,
+        period=period,
+    )
+    bs_map = _parse_screener_section_table(
+        html_text,
+        section_id="balance-sheet",
+        label_map=bs_labels,
+        period=period,
+    )
+    cf_map = (
+        _parse_screener_section_table(
+            html_text,
+            section_id="cash-flow",
+            label_map=cf_labels,
+            period="annual",
+        )
+        if period == "annual"
+        else {}
+    )
+
+    all_periods = sorted(pnl_map.keys()) if pnl_map else sorted(set(bs_map.keys()) | set(cf_map.keys()))
+    rows: list[dict[str, Any]] = []
+    for p_label in all_periods:
+        pnl = pnl_map.get(p_label, {})
+        bs = bs_map.get(p_label, {})
+        cf = cf_map.get(p_label, {})
+        rev = pnl.get("revenue")
+        ni = pnl.get("net_income")
+        debt = bs.get("total_debt")
+        fcf = cf.get("free_cash_flow")
+        if rev is None and ni is None and debt is None and fcf is None:
+            continue
+        ebitda = pnl.get("operating_profit")
+        dep = pnl.get("depreciation")
+        op_inc = round(ebitda - dep, 2) if (ebitda is not None and dep is not None) else ebitda
+        margin = round((ni / rev) * 100.0, 2) if (rev and ni is not None and rev != 0) else None
+        p_end = pnl.get("period_end") or bs.get("period_end") or cf.get("period_end") or ""
+        rows.append(
+            {
+                "symbol": symbol,
+                "company": comp_name,
+                "sector": sector,
+                "currency": "INR",
+                "unit": "INR Crores (₹ Cr)",
+                "period": p_label,
+                "period_end": p_end,
+                "revenue": rev,
+                "net_income": ni,
+                "ebitda": ebitda,
+                "operating_income": op_inc,
+                "total_debt": debt,
+                "cash_and_equivalents": None,
+                "free_cash_flow": fcf,
+                "profit_margin_pct": margin,
+            }
+        )
+    return rows
+
+
+def parse_screener_quarters_html(
+    html_text: str,
+    *,
+    symbol: str,
+    company: str | None = None,
+    sector: str | None = None,
+) -> list[dict[str, Any]]:
+    """Quarterly wrapper preserving existing parser interface."""
+    return parse_screener_statements_html(
+        html_text,
+        symbol=symbol,
+        period="quarterly",
+        company=company,
+        sector=sector,
+    )
+
+
+async def _fetch_screener_india_statements(
+    symbol: str,
+    *,
+    period: Literal["quarterly", "annual"] = "quarterly",
+    company: str | None = None,
+    sector: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch public Screener.in consolidated/standalone P&L, debt, and FCF for Indian NSE/BSE stocks."""
+    if "." not in symbol:
+        return []
+    slug, suffix = symbol.rsplit(".", 1)
+    if suffix.upper() not in ("NS", "BO") or not re.match(r"^[A-Z0-9&-]{1,20}$", slug.upper()):
+        return []
+
+    headers = {
+        "User-Agent": "FinOpsBoundaryAI/1.0 (+https://github.com/mrm202/finance-skills-agent)"
+    }
+    urls = (
+        f"https://www.screener.in/company/{slug.upper()}/consolidated/",
+        f"https://www.screener.in/company/{slug.upper()}/",
+    )
+    async with httpx.AsyncClient(
+        headers=headers,
+        timeout=12.0,
+        follow_redirects=True,
+        transport=transport,
+    ) as client:
+        for url in urls:
+            try:
+                resp = await client.get(url)
+                if resp.status_code != 200:
+                    continue
+                parsed = parse_screener_statements_html(
+                    resp.text,
+                    symbol=symbol,
+                    period=period,
+                    company=company,
+                    sector=sector,
+                )
+                if parsed:
+                    return parsed
+            except Exception:
+                continue
+    return []
+
+
+async def _fetch_screener_india_quarterly(
+    symbol: str,
+    *,
+    company: str | None = None,
+    sector: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Quarterly convenience alias for Screener.in Indian equity backfill."""
+    return await _fetch_screener_india_statements(
+        symbol,
+        period="quarterly",
+        company=company,
+        sector=sector,
+        transport=transport,
+    )
+
+
 async def fetch_financial_statements(
     *,
     symbols: list[str],
@@ -703,25 +971,101 @@ async def fetch_financial_statements(
     cache_hits = 0
 
     async def _bounded(sym: str) -> tuple[str, dict[str, Any] | None, str | None, bool]:
-        cache_key = f"fin:{sym}:{period}:{limit}"
+        cache_key = f"fin3:{sym}:{period}:{limit}"
         if cache is not None:
             cached = cache.get(cache_key)
             if cached is not None and cached.get("rows"):
                 return sym, cached, None, True
         async with sem:
+            data: dict[str, Any] | None = None
             last_err: str | None = None
             for attempt in range(3):
                 try:
-                    data = await asyncio.to_thread(_fetch_single_statement_sync, sym, period, limit)
-                    if data.get("rows"):
-                        if cache is not None:
-                            cache.set(cache_key, data)
-                        return sym, data, None, False
+                    candidate = await asyncio.to_thread(_fetch_single_statement_sync, sym, period, limit)
+                    if candidate.get("rows"):
+                        data = candidate
+                        break
                     last_err = f"{sym}: 0 {period} statement periods returned"
                 except Exception as exc:
                     last_err = f"{sym}: {type(exc).__name__}: {exc}"
                 if attempt < 2:
                     await asyncio.sleep(0.6 * (attempt + 1))
+
+            existing_rows = list(data.get("rows", [])) if data else []
+            complete_inc_count = sum(
+                1
+                for r in existing_rows
+                if r.get("revenue") is not None and r.get("net_income") is not None
+            )
+            has_missing_fields = any(
+                r.get("revenue") is None
+                or r.get("net_income") is None
+                or (
+                    period == "annual"
+                    and (r.get("total_debt") is None or r.get("free_cash_flow") is None)
+                )
+                or (
+                    period == "quarterly"
+                    and str(r.get("period", "")).endswith(("-Q1", "-Q3"))
+                    and r.get("total_debt") is None
+                )
+                for r in existing_rows
+            )
+
+            screener_used = False
+            if sym.endswith((".NS", ".BO")) and (complete_inc_count < limit or has_missing_fields):
+                screener_rows = await _fetch_screener_india_statements(
+                    sym,
+                    period=period,
+                    company=(data or {}).get("company"),
+                    sector=(data or {}).get("sector"),
+                )
+                if screener_rows:
+                    by_period: dict[str, dict[str, Any]] = {
+                        str(r["period"]): dict(r) for r in existing_rows if r.get("period")
+                    }
+                    for s_row in screener_rows:
+                        p_key = str(s_row["period"])
+                        cur = by_period.get(p_key)
+                        if cur is None:
+                            by_period[p_key] = dict(s_row)
+                            screener_used = True
+                        elif str(cur.get("currency") or "").upper() == "INR":
+                            for field_name in (
+                                "revenue",
+                                "net_income",
+                                "ebitda",
+                                "operating_income",
+                                "total_debt",
+                                "free_cash_flow",
+                                "profit_margin_pct",
+                            ):
+                                if cur.get(field_name) is None and s_row.get(field_name) is not None:
+                                    cur[field_name] = s_row[field_name]
+                                    screener_used = True
+
+                    selected_keys = sorted(by_period.keys(), reverse=True)[:limit]
+                    merged_rows = [by_period[k] for k in sorted(selected_keys)]
+                    first_s = screener_rows[-1]
+                    if data is None:
+                        data = {
+                            "symbol": sym,
+                            "company": first_s.get("company") or sym,
+                            "sector": first_s.get("sector"),
+                            "currency": "INR",
+                            "unit": "INR Crores (₹ Cr)",
+                            "periods_available": len(merged_rows),
+                            "rows": merged_rows,
+                        }
+                    else:
+                        data["rows"] = merged_rows
+                        data["periods_available"] = len(merged_rows)
+                    data["screener_augmented"] = screener_used
+
+            if data and data.get("rows"):
+                if cache is not None:
+                    cache.set(cache_key, data)
+                return sym, data, None, False
             return sym, None, last_err or f"{sym}: empty response", False
 
     results = await asyncio.gather(*(_bounded(s) for s in clean_syms))
@@ -744,6 +1088,7 @@ async def fetch_financial_statements(
                 "currency": data["currency"],
                 "unit": data["unit"],
                 "periods_available": data["periods_available"],
+                "screener_augmented": bool(data.get("screener_augmented")),
             }
         )
         all_rows.extend(dict(r) for r in data["rows"])
@@ -794,8 +1139,31 @@ async def fetch_financial_statements(
 
     currencies = sorted({r["currency"] for r in filtered_rows})
     units = sorted({r["unit"] for r in filtered_rows})
-    max_avail = max((c["periods_available"] for c in companies), default=0)
+    rows_by_sym: dict[str, list[dict[str, Any]]] = {}
+    for r in filtered_rows:
+        rows_by_sym.setdefault(str(r["symbol"]), []).append(r)
 
+    stale_or_partial: list[str] = []
+    for comp in companies:
+        sym_rows = rows_by_sym.get(str(comp["symbol"]), [])
+        inc_rows = [
+            r
+            for r in sym_rows
+            if r.get("revenue") is not None or r.get("net_income") is not None
+        ]
+        comp["periods_available"] = len(inc_rows)
+        comp["total_statement_rows"] = len(sym_rows)
+        comp["latest_income_period"] = inc_rows[-1]["period"] if inc_rows else None
+        if len(inc_rows) < limit:
+            stale_or_partial.append(
+                f"{comp['symbol']}={len(inc_rows)}/{limit}"
+                + (f" (latest {comp['latest_income_period']})" if comp["latest_income_period"] else "")
+            )
+
+    min_inc_avail = min((int(c["periods_available"]) for c in companies), default=0)
+    max_inc_avail = max((int(c["periods_available"]) for c in companies), default=0)
+
+    augmented_syms = [c["symbol"] for c in companies if c.get("screener_augmented")]
     notices: list[str] = []
     if not filtered_rows:
         notices.append(f"No {period} financial statement rows returned for {', '.join(clean_syms)}.")
@@ -804,10 +1172,15 @@ async def fetch_financial_statements(
             notices.append(
                 f"Retrieved {len(companies)}/{len(clean_syms)} requested tickers. Failed/unavailable: {'; '.join(errors)}."
             )
-        if max_avail < limit:
+        if augmented_syms:
             notices.append(
-                f"Requested {limit} {period} periods; Yahoo Finance currently exposes up to {max_avail} "
-                f"recent {period} periods per ticker (reported transparently without fabricating missing history)."
+                f"Backfilled missing quarterly income periods for {', '.join(augmented_syms)} from Screener.in consolidated INR Crores filings."
+            )
+        if min_inc_avail < limit or len(stale_or_partial) > 0:
+            notices.append(
+                f"Requested {limit} {period} periods; partial quarterly income statements remain for "
+                f"({', '.join(stale_or_partial)}; max complete={max_inc_avail}/{limit}). "
+                "Compare quarterly averages ('mean') or per-period trend lines rather than summing unequal quarter counts."
             )
         if fx_notes:
             notices.append(
@@ -1148,10 +1521,14 @@ def aggregate_verified_dataset(
 
     if common_periods_only and has_period_col and has_entity_col and "period" not in group_by:
         periods_by_entity: dict[str, set[str]] = {}
+        metric_cols = [c for c in metrics.keys() if c]
         for r in rows:
             ent = str(r.get(entity_key) or "")
             per = str(r.get("period") or "")
-            if ent and per:
+            has_metric = (
+                any(r.get(c) is not None for c in metric_cols) if metric_cols else True
+            )
+            if ent and per and has_metric:
                 periods_by_entity.setdefault(ent, set()).add(per)
         if periods_by_entity:
             shared = set.intersection(*periods_by_entity.values())
@@ -1160,8 +1537,8 @@ def aggregate_verified_dataset(
                 rows = [r for r in rows if str(r.get("period") or "") in shared]
             else:
                 period_coverage_warning = (
-                    "common_periods_only=True requested, but entities share 0 overlapping periods; "
-                    "retaining full dataset."
+                    "common_periods_only=True requested, but entities share 0 overlapping periods "
+                    "with non-null metrics; retaining full dataset."
                 )
 
     buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
@@ -1190,7 +1567,15 @@ def aggregate_verified_dataset(
             rec["unit"] = next(iter(group_units))
 
         if has_period_col and "period" not in group_by:
-            periods_in_group = sorted({str(r["period"]) for r in group_rows if r.get("period")})
+            metric_cols = [c for c in metrics.keys() if c]
+            periods_in_group = sorted(
+                {
+                    str(r["period"])
+                    for r in group_rows
+                    if r.get("period")
+                    and (any(r.get(c) is not None for c in metric_cols) if metric_cols else True)
+                }
+            )
             rec["period_count"] = len(periods_in_group)
             distinct_period_counts.add(len(periods_in_group))
 
@@ -1228,8 +1613,8 @@ def aggregate_verified_dataset(
 
     if not common_periods_only and len(distinct_period_counts) > 1:
         period_coverage_warning = (
-            f"Unequal period counts across groups ({sorted(distinct_period_counts)} periods); "
-            "pass common_periods_only=True for strict apples-to-apples cumulative sums."
+            f"Unequal non-null period counts across groups ({sorted(distinct_period_counts)} quarters); "
+            "do NOT present unequal multi-quarter sums side by side as comparable totals—use quarterly 'mean' or common_periods_only=True."
         )
 
     if sort_by and out_rows and sort_by in out_rows[0]:

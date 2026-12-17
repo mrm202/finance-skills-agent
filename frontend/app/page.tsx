@@ -1,17 +1,20 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  CornerDownRight,
   Cpu,
   Database,
   FileCheck2,
   GitBranch,
   Globe,
+  History,
   Lock,
+  MessageSquarePlus,
   Play,
   Shield,
   Sparkles,
@@ -19,7 +22,12 @@ import {
 } from "lucide-react";
 import { BriefingMarkdown } from "@/components/BriefingMarkdown";
 import {
+  ChatHistoryPanel,
+  type SavedChatSessionSummary,
+} from "@/components/ChatHistoryPanel";
+import {
   ExecutionTracePanel,
+  type ClarificationQuestion,
   type LogLevel,
   type RunTelemetry,
   type StreamEventItem,
@@ -67,6 +75,42 @@ interface UIErrorState {
   title: string;
   detail: string;
 }
+
+interface ChatTurn {
+  id: string;
+  sessionId: string;
+  query: string;
+  includeChart: boolean;
+  requireHitl: boolean;
+  status: "running" | "completed" | "interrupted" | "rejected" | "error";
+  errorState: UIErrorState | null;
+  telemetry: RunTelemetry;
+  events: StreamEventItem[];
+  traceLogs: TraceLogItem[];
+  kpi: KPISummary | null;
+  chartSpecs: PlotlySpec[];
+  imageCard: ValidatedImage | null;
+  narrative: string;
+  interrupted: boolean;
+  interruptPreview: Record<string, unknown> | null;
+  hitlDecision: Record<string, unknown> | null;
+  clarificationQuestions?: ClarificationQuestion[];
+  createdAt?: string;
+}
+
+const SAAS_FOLLOWUP_SUGGESTIONS = [
+  "What about 2026-Q2?",
+  "Break down churn by segment",
+  "Compare that to Snowflake",
+  "Plot an ARR comparison chart",
+];
+
+const MARKET_FOLLOWUP_SUGGESTIONS = [
+  "Compare share prices and 1Y momentum",
+  "Compare 6-quarter revenue and profit margins",
+  "Show valuation and debt ratios",
+  "Summarize key catalysts and risks",
+];
 
 const TENANT_ID = "damco-demo";
 const USER_ID = "cfo-reviewer";
@@ -163,21 +207,17 @@ export default function HomePage() {
 
   const [running, setRunning] = useState<boolean>(false);
   const [errorState, setErrorState] = useState<UIErrorState | null>(null);
-  const [telemetry, setTelemetry] = useState<RunTelemetry>({
-    selectedBranches: [],
-    completedBranches: [],
-  });
-  const [events, setEvents] = useState<StreamEventItem[]>([]);
-  const [traceLogs, setTraceLogs] = useState<TraceLogItem[]>([]);
-  const [kpi, setKpi] = useState<KPISummary | null>(null);
-  const [chartSpecs, setChartSpecs] = useState<PlotlySpec[]>([]);
-  const [imageCard, setImageCard] = useState<ValidatedImage | null>(null);
-  const [narrative, setNarrative] = useState<string>("");
-  const [interrupted, setInterrupted] = useState<boolean>(false);
-  const [interruptPreview, setInterruptPreview] = useState<Record<string, unknown> | null>(null);
-  const [hitlDecision, setHitlDecision] = useState<Record<string, unknown> | null>(null);
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [traceScope, setTraceScope] = useState<"all" | string>("all");
+  const [followUpQuery, setFollowUpQuery] = useState<string>("");
+  const [followUpChart, setFollowUpChart] = useState<boolean>(true);
+  const [followUpHitl, setFollowUpHitl] = useState<boolean>(false);
   const [auditRecords, setAuditRecords] = useState<AuditRecord[]>([]);
   const [activeTab, setActiveTab] = useState<"briefing" | "security" | "audit">("briefing");
+  const [showHistoryDrawer, setShowHistoryDrawer] = useState<boolean>(false);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(false);
+  const [savedSessions, setSavedSessions] = useState<SavedChatSessionSummary[]>([]);
 
   const [authRequired, setAuthRequired] = useState<boolean>(false);
   const [apiToken, setApiToken] = useState<string>("");
@@ -226,52 +266,289 @@ export default function HomePage() {
     [buildAuthHeaders]
   );
 
+  const refreshHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    try {
+      const params = new URLSearchParams({
+        tenant_id: TENANT_ID,
+        user_id: USER_ID,
+        limit: "50",
+      });
+      const res = await fetch(`/api/v1/chats?${params.toString()}`, {
+        headers: buildAuthHeaders(),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setSavedSessions(Array.isArray(data.sessions) ? data.sessions : []);
+      }
+    } catch {
+      // ignore transient history fetch errors
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [buildAuthHeaders]);
+
+  const startNewChat = useCallback(() => {
+    setSessionId(`demo-${Date.now().toString(36)}`);
+    setErrorState(null);
+    setTurns([]);
+    setActiveTurnId(null);
+    setFollowUpQuery("");
+    setAuditRecords([]);
+    setActiveTab("briefing");
+    setShowHistoryDrawer(false);
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("session");
+      window.history.replaceState({}, "", url.toString());
+    }
+  }, []);
+
+  const loadSavedSession = useCallback(
+    async (sid: string) => {
+      setErrorState(null);
+      try {
+        const res = await fetch(`/api/v1/chats/${TENANT_ID}/${USER_ID}/${sid}`, {
+          headers: buildAuthHeaders(),
+        });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+          setErrorState({
+            title: errorTitleForStatus(res.status),
+            detail: extractErrorDetail(errBody, res.status),
+          });
+          return;
+        }
+        const detail = await res.json();
+        const rawRuns = Array.isArray(detail.runs) ? detail.runs : [];
+        if (rawRuns.length === 0) return;
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const restoredTurns: ChatTurn[] = rawRuns.map((run: any, idx: number) => {
+          const rawImg = run.validated_images;
+          let restoredImage: ValidatedImage | null = null;
+          if (rawImg && typeof rawImg === "object") {
+            if ("proxy_url" in rawImg || "verified_data_uri" in rawImg) {
+              restoredImage = rawImg as ValidatedImage;
+            } else if (
+              "web_branch" in rawImg &&
+              rawImg.web_branch &&
+              typeof rawImg.web_branch === "object"
+            ) {
+              restoredImage = rawImg.web_branch as ValidatedImage;
+            }
+          }
+          const statusValue = String(run.status ?? "completed");
+          const mappedStatus: ChatTurn["status"] =
+            statusValue === "interrupted" ||
+            statusValue === "rejected" ||
+            statusValue === "error"
+              ? statusValue
+              : "completed";
+          return {
+            id: String(run.trace_id || `${sid}-turn-${idx + 1}`),
+            sessionId: sid,
+            query: String(run.query ?? ""),
+            includeChart: Boolean(run.include_chart),
+            requireHitl: Boolean(run.require_hitl),
+            status: mappedStatus,
+            errorState:
+              mappedStatus === "error" && run.error_detail
+                ? { title: "Saved Run Error", detail: String(run.error_detail) }
+                : null,
+            telemetry:
+              run.telemetry && typeof run.telemetry === "object"
+                ? {
+                    selectedBranches: [],
+                    completedBranches: [],
+                    ...run.telemetry,
+                  }
+                : { selectedBranches: [], completedBranches: [] },
+            events: Array.isArray(run.events) ? run.events : [],
+            traceLogs: Array.isArray(run.trace_logs) ? run.trace_logs : [],
+            kpi: run.kpi_summary ?? null,
+            chartSpecs: Array.isArray(run.chart_specs) ? run.chart_specs : [],
+            imageCard: restoredImage,
+            narrative: String(run.final_narrative ?? ""),
+            interrupted: Boolean(run.interrupted),
+            interruptPreview: run.interrupt_payload ?? null,
+            hitlDecision: run.hitl_decision ?? null,
+            clarificationQuestions: Array.isArray(run.telemetry?.clarificationQuestions)
+              ? (run.telemetry.clarificationQuestions as ClarificationQuestion[])
+              : undefined,
+            createdAt: typeof run.created_at === "string" ? run.created_at : undefined,
+          };
+        });
+
+        const latest = restoredTurns[restoredTurns.length - 1];
+        setSessionId(sid);
+        setQuery(latest.query);
+        setIncludeChart(latest.includeChart);
+        setRequireHitl(latest.requireHitl);
+        setTurns(restoredTurns);
+        setActiveTurnId(latest.id);
+        setTraceScope("all");
+        setFollowUpQuery("");
+        setErrorState(latest.errorState);
+        setActiveTab("briefing");
+        setShowHistoryDrawer(false);
+
+        if (typeof window !== "undefined") {
+          const url = new URL(window.location.href);
+          url.searchParams.set("session", sid);
+          window.history.replaceState({}, "", url.toString());
+        }
+        await refreshAudit(sid);
+      } catch (err) {
+        setErrorState({
+          title: "Failed to Load Saved Chat",
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [buildAuthHeaders, refreshAudit]
+  );
+
+  const deleteSavedSession = useCallback(
+    async (sid: string) => {
+      try {
+        const res = await fetch(`/api/v1/chats/${TENANT_ID}/${USER_ID}/${sid}`, {
+          method: "DELETE",
+          headers: buildAuthHeaders(),
+        });
+        if (res.ok) {
+          setSavedSessions((prev) => prev.filter((item) => item.session_id !== sid));
+          if (sid === sessionId) {
+            startNewChat();
+          }
+        }
+      } catch {
+        // ignore transient delete errors
+      }
+    },
+    [buildAuthHeaders, sessionId, startNewChat]
+  );
+
   useEffect(() => {
     refreshHealth();
-  }, [refreshHealth]);
+    refreshHistory();
+    if (typeof window !== "undefined") {
+      const urlSid = new URLSearchParams(window.location.search).get("session");
+      if (urlSid) {
+        loadSavedSession(urlSid);
+      }
+    }
+  }, [refreshHealth, refreshHistory, loadSavedSession]);
 
-  async function runAnalysis() {
-    // Always generate a bounded session ID (< 32 chars) instead of appending onto prior runs.
+  async function runAnalysis(options?: {
+    mode?: "new" | "followup";
+    overrideQuery?: string;
+    overrideIncludeChart?: boolean;
+    overrideRequireHitl?: boolean;
+  }) {
+    const isFollowUp = options?.mode === "followup" && turns.length > 0;
+    const activeQuery = (options?.overrideQuery ?? query).trim();
+    if (!activeQuery || running) return;
+
+    const activeIncludeChart = options?.overrideIncludeChart ?? includeChart;
+    const activeRequireHitl = options?.overrideRequireHitl ?? requireHitl;
     const runStartedMs = Date.now();
-    const sid = `demo-${runStartedMs.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const sid = isFollowUp
+      ? sessionId
+      : `demo-${runStartedMs.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const turnId = `turn-${runStartedMs}-${Math.random().toString(36).slice(2, 6)}`;
     let seq = 0;
     const nextId = (prefix: string) => `${prefix}-${runStartedMs}-${++seq}`;
 
-    setSessionId(sid);
+    const patchActiveTurn = (updater: (prev: ChatTurn) => ChatTurn) => {
+      setTurns((prev) => prev.map((t) => (t.id === turnId ? updater(t) : t)));
+    };
+    const setTelemetry = (fn: (prev: RunTelemetry) => RunTelemetry) =>
+      patchActiveTurn((t) => ({ ...t, telemetry: fn(t.telemetry) }));
+    const setEvents = (fn: (prev: StreamEventItem[]) => StreamEventItem[]) =>
+      patchActiveTurn((t) => ({ ...t, events: fn(t.events) }));
+    const setTraceLogs = (fn: (prev: TraceLogItem[]) => TraceLogItem[]) =>
+      patchActiveTurn((t) => ({ ...t, traceLogs: fn(t.traceLogs) }));
+    const setKpi = (v: KPISummary | null) => patchActiveTurn((t) => ({ ...t, kpi: v }));
+    const setChartSpecs = (v: PlotlySpec[] | ((prev: PlotlySpec[]) => PlotlySpec[])) =>
+      patchActiveTurn((t) => ({
+        ...t,
+        chartSpecs: typeof v === "function" ? v(t.chartSpecs) : v,
+      }));
+    const setImageCard = (v: ValidatedImage | null) =>
+      patchActiveTurn((t) => ({ ...t, imageCard: v }));
+    const setNarrative = (v: string) => patchActiveTurn((t) => ({ ...t, narrative: v }));
+    const setInterrupted = (v: boolean) =>
+      patchActiveTurn((t) => ({
+        ...t,
+        interrupted: v,
+        status: v ? "interrupted" : t.status,
+      }));
+    const setInterruptPreview = (v: Record<string, unknown> | null) =>
+      patchActiveTurn((t) => ({ ...t, interruptPreview: v }));
+    const setHitlDecision = (v: Record<string, unknown> | null) =>
+      patchActiveTurn((t) => ({ ...t, hitlDecision: v }));
+    const setClarificationQuestions = (v: ClarificationQuestion[]) =>
+      patchActiveTurn((t) => ({ ...t, clarificationQuestions: v }));
+
+    const initialTurn: ChatTurn = {
+      id: turnId,
+      sessionId: sid,
+      query: activeQuery,
+      includeChart: activeIncludeChart,
+      requireHitl: activeRequireHitl,
+      status: "running",
+      errorState: null,
+      telemetry: {
+        startedAtMs: runStartedMs,
+        selectedBranches: [],
+        completedBranches: [],
+      },
+      events: [],
+      traceLogs: [
+        {
+          id: nextId("log"),
+          ts: new Date(runStartedMs).toISOString(),
+          offsetMs: 0,
+          stage: "client",
+          level: "info",
+          message: `POST /api/v1/analyze/stream (${sid}${isFollowUp ? " · follow-up" : ""})`,
+          details: {
+            tenant_id: TENANT_ID,
+            user_id: USER_ID,
+            session_id: sid,
+            query: activeQuery,
+            include_chart: activeIncludeChart,
+            require_hitl: activeRequireHitl,
+            follow_up: isFollowUp,
+          },
+        },
+      ],
+      kpi: null,
+      chartSpecs: [],
+      imageCard: null,
+      narrative: "",
+      interrupted: false,
+      interruptPreview: null,
+      hitlDecision: null,
+      createdAt: new Date(runStartedMs).toISOString(),
+    };
+
+    if (!isFollowUp) {
+      setSessionId(sid);
+      setTurns([initialTurn]);
+      setAuditRecords([]);
+    } else {
+      setTurns((prev) => [...prev, initialTurn]);
+      setFollowUpQuery("");
+    }
+    setActiveTurnId(turnId);
+    setTraceScope("all");
     setRunning(true);
     setErrorState(null);
-    setTelemetry({
-      startedAtMs: runStartedMs,
-      selectedBranches: [],
-      completedBranches: [],
-    });
-    setEvents([]);
-    setTraceLogs([
-      {
-        id: nextId("log"),
-        ts: new Date(runStartedMs).toISOString(),
-        offsetMs: 0,
-        stage: "client",
-        level: "info",
-        message: `POST /api/v1/analyze/stream (${sid})`,
-        details: {
-          tenant_id: TENANT_ID,
-          user_id: USER_ID,
-          session_id: sid,
-          query,
-          include_chart: includeChart,
-          require_hitl: requireHitl,
-        },
-      },
-    ]);
-    setKpi(null);
-    setChartSpecs([]);
-    setImageCard(null);
-    setNarrative("");
-    setInterrupted(false);
-    setInterruptPreview(null);
-    setHitlDecision(null);
     setActiveTab("briefing");
+
+    let streamFailed = false;
 
     try {
       const streamRes = await fetch("/api/v1/analyze/stream", {
@@ -281,9 +558,9 @@ export default function HomePage() {
           tenant_id: TENANT_ID,
           user_id: USER_ID,
           session_id: sid,
-          query,
-          include_chart: includeChart,
-          require_hitl: requireHitl,
+          query: activeQuery,
+          include_chart: activeIncludeChart,
+          require_hitl: activeRequireHitl,
         }),
       });
 
@@ -299,7 +576,13 @@ export default function HomePage() {
         }
         const detail = extractErrorDetail(errorPayload, streamRes.status);
         const title = errorTitleForStatus(streamRes.status);
+        streamFailed = true;
         setErrorState({ title, detail });
+        patchActiveTurn((t) => ({
+          ...t,
+          status: "error",
+          errorState: { title, detail },
+        }));
         setTraceLogs((prev) => [
           ...prev,
           {
@@ -403,7 +686,13 @@ export default function HomePage() {
 
         if (frameEvent === "error") {
           const detail = extractErrorDetail(chunk, 500);
+          streamFailed = true;
           setErrorState({ title: "Analysis Stream Error", detail });
+          patchActiveTurn((t) => ({
+            ...t,
+            status: "error",
+            errorState: { title: "Analysis Stream Error", detail },
+          }));
           setTraceLogs((prev) => [
             ...prev,
             {
@@ -695,6 +984,26 @@ export default function HomePage() {
                 data: payload,
               },
             ]);
+          } else if (evName === "clarification_needed") {
+            const questions = Array.isArray(payload.questions)
+              ? (payload.questions as ClarificationQuestion[])
+              : [];
+            if (questions.length > 0) {
+              setClarificationQuestions(questions);
+            }
+            setEvents((prev) => [
+              ...prev,
+              {
+                id: nextId("clarify"),
+                ts: evTs,
+                offsetMs,
+                ns,
+                type: "route",
+                label: "Clarifying Questions Asked",
+                summary: `${questions.length} clarification question(s) requested before market fetch`,
+                data: payload,
+              },
+            ]);
           } else if (evName === "guardrail_blocked") {
             setEvents((prev) => [
               ...prev,
@@ -714,7 +1023,7 @@ export default function HomePage() {
         } else if (chunk.type === "updates" && chunk.data) {
           if (ns === "root") {
             const finishedKeys = Object.keys(chunk.data).filter((k) =>
-              ["sql_branch", "web_branch", "kpi_branch", "synthesize", "hitl_gate"].includes(k)
+              ["clarify", "sql_branch", "web_branch", "kpi_branch", "synthesize", "hitl_gate"].includes(k)
             );
             if (finishedKeys.length > 0) {
               setTelemetry((prev) => ({
@@ -723,6 +1032,17 @@ export default function HomePage() {
                   new Set([...prev.completedBranches, ...finishedKeys])
                 ),
               }));
+            }
+          }
+          const clarifyNode = chunk.data.clarify;
+          if (clarifyNode) {
+            if (Array.isArray(clarifyNode.clarification_questions)) {
+              setClarificationQuestions(
+                clarifyNode.clarification_questions as ClarificationQuestion[]
+              );
+            }
+            if (clarifyNode.final_narrative) {
+              setNarrative(clarifyNode.final_narrative);
             }
           }
           const synth = chunk.data.synthesize;
@@ -755,13 +1075,35 @@ export default function HomePage() {
       }
 
       if (buffer.trim()) processFrame(buffer);
-      await refreshAudit(sid);
+      patchActiveTurn((t) => {
+        if (streamFailed || t.status === "error") return { ...t, status: "error" };
+        if (t.interrupted) return { ...t, status: "interrupted" };
+        if (
+          t.hitlDecision &&
+          typeof t.hitlDecision === "object" &&
+          t.hitlDecision.approved === false
+        ) {
+          return { ...t, status: "rejected" };
+        }
+        return { ...t, status: "completed" };
+      });
+      if (typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        url.searchParams.set("session", sid);
+        window.history.replaceState({}, "", url.toString());
+      }
+      await Promise.all([refreshAudit(sid), refreshHistory()]);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       setErrorState({
         title: "Execution Error",
         detail,
       });
+      patchActiveTurn((t) => ({
+        ...t,
+        status: "error",
+        errorState: { title: "Execution Error", detail },
+      }));
       setTraceLogs((prev) => [
         ...prev,
         {
@@ -778,7 +1120,7 @@ export default function HomePage() {
     }
   }
 
-  async function handleResume(approved: boolean) {
+  async function handleResume(turnIdToResume: string, approved: boolean) {
     setRunning(true);
     setErrorState(null);
     try {
@@ -804,9 +1146,22 @@ export default function HomePage() {
         return;
       }
       const data = await res.json();
-      setInterrupted(false);
-      setHitlDecision(data.hitl_decision);
-      await refreshAudit(sessionId);
+      setTurns((prev) =>
+        prev.map((t) =>
+          t.id === turnIdToResume
+            ? {
+                ...t,
+                interrupted: false,
+                hitlDecision: data.hitl_decision,
+                status: approved ? "completed" : "rejected",
+                narrative: data.final_narrative
+                  ? String(data.final_narrative)
+                  : t.narrative,
+              }
+            : t
+        )
+      );
+      await Promise.all([refreshAudit(sessionId), refreshHistory()]);
     } catch (err) {
       setErrorState({
         title: "HITL Resume Failed",
@@ -818,6 +1173,106 @@ export default function HomePage() {
   }
 
   const skillEntries = Object.entries(verifiedSkills) as [string, string][];
+  const inspectedTurn =
+    turns.find((t) => t.id === activeTurnId) ?? turns[turns.length - 1] ?? null;
+  const latestTurn = turns[turns.length - 1] ?? null;
+
+  const {
+    traceTelemetry,
+    traceEvents,
+    traceLogs,
+    traceRunning,
+    traceInterrupted,
+    traceHasError,
+    traceImageCard,
+  } = useMemo(() => {
+    if (turns.length === 0) {
+      return {
+        traceTelemetry: { selectedBranches: [], completedBranches: [] } as RunTelemetry,
+        traceEvents: [] as StreamEventItem[],
+        traceLogs: [] as TraceLogItem[],
+        traceRunning: running,
+        traceInterrupted: false,
+        traceHasError: Boolean(errorState),
+        traceImageCard: null as ValidatedImage | null,
+      };
+    }
+
+    if (traceScope !== "all") {
+      const target = turns.find((t) => t.id === traceScope) ?? turns[turns.length - 1];
+      return {
+        traceTelemetry: target.telemetry,
+        traceEvents: target.events,
+        traceLogs: target.traceLogs,
+        traceRunning: running && target.status === "running",
+        traceInterrupted: target.interrupted,
+        traceHasError: Boolean(target.errorState),
+        traceImageCard: target.imageCard,
+      };
+    }
+
+    const showTurnBadge = turns.length > 1;
+    let runningOffsetAcc = 0;
+    const mergedEvents: StreamEventItem[] = [];
+    const mergedLogs: TraceLogItem[] = [];
+    for (let i = 0; i < turns.length; i += 1) {
+      const turn = turns[i];
+      const turnNum = showTurnBadge ? i + 1 : undefined;
+      for (const ev of turn.events) {
+        mergedEvents.push({
+          ...ev,
+          id: `${turn.id}::${ev.id}`,
+          offsetMs: runningOffsetAcc + ev.offsetMs,
+          turnNumber: turnNum,
+        });
+      }
+      for (const log of turn.traceLogs) {
+        mergedLogs.push({
+          ...log,
+          id: `${turn.id}::${log.id}`,
+          offsetMs: runningOffsetAcc + log.offsetMs,
+          turnNumber: turnNum,
+        });
+      }
+      runningOffsetAcc += turn.telemetry.serverElapsedMs ?? 0;
+    }
+
+    const activeRunningTurn = turns.find((t) => t.status === "running");
+    const latest = turns[turns.length - 1];
+    const priorElapsedMs = turns
+      .filter((t) => t.id !== activeRunningTurn?.id)
+      .reduce((sum, t) => sum + (t.telemetry.serverElapsedMs ?? 0), 0);
+    const totalCompletedMs = turns.reduce(
+      (sum, t) => sum + (t.telemetry.serverElapsedMs ?? 0),
+      0
+    );
+
+    const combinedTelemetry: RunTelemetry =
+      running && activeRunningTurn
+        ? {
+            ...activeRunningTurn.telemetry,
+            baseElapsedMs: priorElapsedMs,
+            serverElapsedMs: undefined,
+          }
+        : {
+            ...latest.telemetry,
+            baseElapsedMs: totalCompletedMs,
+            serverElapsedMs: totalCompletedMs > 0 ? totalCompletedMs : undefined,
+          };
+
+    const latestImage =
+      [...turns].reverse().find((t) => t.imageCard !== null)?.imageCard ?? null;
+
+    return {
+      traceTelemetry: combinedTelemetry,
+      traceEvents: mergedEvents,
+      traceLogs: mergedLogs,
+      traceRunning: running,
+      traceInterrupted: Boolean(latest.interrupted),
+      traceHasError: turns.some((t) => Boolean(t.errorState)) || Boolean(errorState),
+      traceImageCard: latestImage,
+    };
+  }, [turns, traceScope, running, errorState]);
 
   return (
     <div className="min-h-screen">
@@ -890,6 +1345,21 @@ export default function HomePage() {
                 </span>
               </button>
             </nav>
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowHistoryDrawer(true);
+                refreshHistory();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/35 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-300 transition hover:bg-sky-500/20"
+            >
+              <History className="h-3.5 w-3.5" />
+              <span>History</span>
+              <span className="rounded-full bg-slate-900/90 px-1.5 py-0.5 text-[10px] tabular-nums text-sky-200">
+                {savedSessions.length}
+              </span>
+            </button>
 
             <button
               type="button"
@@ -980,7 +1450,7 @@ export default function HomePage() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !running) runAnalysis();
+                  if (e.key === "Enter" && !running) runAnalysis({ mode: "new" });
                 }}
                 placeholder="Ask a financial question across internal SaaS views, SEC EDGAR filings, or public markets..."
                 className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-4 py-3 text-sm text-slate-100 placeholder-slate-500 shadow-inner focus:border-sky-500 focus:outline-none"
@@ -1025,7 +1495,7 @@ export default function HomePage() {
               <button
                 type="button"
                 disabled={running}
-                onClick={runAnalysis}
+                onClick={() => runAnalysis({ mode: "new" })}
                 className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-sky-500 to-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-sky-500/20 transition hover:from-sky-400 hover:to-blue-500 disabled:opacity-50"
               >
                 <Play className="h-4 w-4 fill-current" />
@@ -1124,16 +1594,49 @@ export default function HomePage() {
           <div className="grid gap-6 lg:grid-cols-12">
             {/* Left 4 cols: Execution Trace & Proxied Visual */}
             <aside className="space-y-5 lg:col-span-4">
+              {turns.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900/70 p-2 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setTraceScope("all")}
+                    className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                      traceScope === "all"
+                        ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/35"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    All Turns ({turns.length})
+                  </button>
+                  {turns.map((t, idx) => (
+                    <button
+                      key={`scope-${t.id}`}
+                      type="button"
+                      onClick={() => {
+                        setTraceScope(t.id);
+                        setActiveTurnId(t.id);
+                      }}
+                      className={`rounded-lg px-2 py-1 font-mono text-[10.5px] transition ${
+                        traceScope === t.id
+                          ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/35"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      T{idx + 1}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <ExecutionTracePanel
-                running={running}
-                interrupted={interrupted}
-                hasError={Boolean(errorState)}
-                telemetry={telemetry}
-                events={events}
+                running={traceRunning}
+                interrupted={traceInterrupted}
+                hasError={traceHasError}
+                telemetry={traceTelemetry}
+                events={traceEvents}
                 traceLogs={traceLogs}
               />
 
-              {imageCard && (
+              {traceImageCard && (
                 <div className="overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/65 shadow-xl shadow-black/25">
                   <div className="flex items-center justify-between border-b border-slate-800/80 px-4 py-2.5">
                     <span className="text-xs font-semibold text-slate-200">
@@ -1144,42 +1647,28 @@ export default function HomePage() {
                     </span>
                   </div>
                   <div className="p-3">
-                    {(imageCard.verified_data_uri || imageCard.proxy_url) && (
+                    {(traceImageCard.verified_data_uri || traceImageCard.proxy_url) && (
                       // eslint-disable-next-line @next/next/no-img-element
                       <img
-                        src={imageCard.verified_data_uri || imageCard.proxy_url}
-                        alt={imageCard.caption || "Proxied earnings visual"}
+                        src={traceImageCard.verified_data_uri || traceImageCard.proxy_url}
+                        alt={traceImageCard.caption || "Proxied earnings visual"}
                         className="w-full rounded-xl border border-slate-800 object-cover"
                       />
                     )}
                     <p className="mt-2.5 text-xs font-medium text-slate-200">
-                      {imageCard.caption}
+                      {traceImageCard.caption}
                     </p>
                     <p className="mt-0.5 truncate font-mono text-[10px] text-slate-500">
-                      {imageCard.source_host} · {imageCard.proxy_url}
+                      {traceImageCard.source_host} · {traceImageCard.proxy_url}
                     </p>
                   </div>
                 </div>
               )}
             </aside>
 
-            {/* Right 8 cols: Ready Topology OR KPIs + HITL + Multi-Chart Plotly + Briefing */}
-            <main className="space-y-5 lg:col-span-8">
-              {running && !kpi && chartSpecs.length === 0 && !narrative && (
-                <div className="space-y-4">
-                  <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-                    {[0, 1, 2, 3].map((idx) => (
-                      <div
-                        key={idx}
-                        className="h-24 animate-pulse rounded-2xl border border-slate-800/90 bg-slate-900/60"
-                      />
-                    ))}
-                  </div>
-                  <div className="h-80 animate-pulse rounded-2xl border border-slate-800/90 bg-slate-900/60" />
-                </div>
-              )}
-
-              {!running && !kpi && chartSpecs.length === 0 && !narrative && !interrupted && (
+            {/* Right 8 cols: Ready Topology OR Multi-Turn Thread + Follow-up Composer */}
+            <main className="space-y-6 lg:col-span-8">
+              {turns.length === 0 && (
                 <div className="rounded-2xl border border-slate-800/90 bg-slate-900/55 p-6 shadow-xl shadow-black/25">
                   <div className="mb-4 flex items-center gap-2.5">
                     <GitBranch className="h-4 w-4 text-sky-400" />
@@ -1224,139 +1713,371 @@ export default function HomePage() {
                 </div>
               )}
 
-              {interrupted && interruptPreview && (
-                <div className="rounded-2xl border border-amber-500/50 bg-amber-950/30 p-5 shadow-lg">
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                    <div>
-                      <h3 className="flex items-center gap-2 text-sm font-semibold text-amber-200">
-                        <AlertTriangle className="h-4 w-4 text-amber-400" />
-                        Human-in-the-Loop Approval Required (<code>interrupt()</code>)
-                      </h3>
-                      <p className="mt-1 text-xs text-amber-100/80">
-                        Inspect the exact AST-validated SQL, dataset references, and SEC accessions
-                        before resuming under <code>durability=&quot;sync&quot;</code>.
-                      </p>
-                    </div>
-                    <div className="flex gap-2">
+              {turns.map((turn, idx) => {
+                const isInspected = inspectedTurn?.id === turn.id;
+                return (
+                  <section
+                    key={turn.id}
+                    className={`space-y-4 rounded-2xl border p-4 transition ${
+                      isInspected && turns.length > 1
+                        ? "border-sky-500/45 bg-slate-900/45"
+                        : "border-slate-800/80 bg-slate-950/35"
+                    }`}
+                  >
+                    {/* Turn Prompt Header */}
+                    <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-800/80 pb-3">
+                      <div className="flex items-start gap-2.5">
+                        <span className="mt-0.5 rounded-md border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
+                          Turn {idx + 1}
+                        </span>
+                        <p className="text-sm font-medium text-slate-100">{turn.query}</p>
+                      </div>
                       <button
                         type="button"
-                        disabled={running}
-                        onClick={() => handleResume(true)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+                        onClick={() => {
+                          if (traceScope === turn.id) {
+                            setTraceScope("all");
+                          } else {
+                            setTraceScope(turn.id);
+                            setActiveTurnId(turn.id);
+                          }
+                        }}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                          traceScope === turn.id
+                            ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                            : "border-slate-700/80 bg-slate-900 text-slate-400 hover:text-slate-200"
+                        }`}
                       >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        Approve & Commit
-                      </button>
-                      <button
-                        type="button"
-                        disabled={running}
-                        onClick={() => handleResume(false)}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/50 bg-rose-950/60 px-4 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-900/60"
-                      >
-                        Reject
+                        {traceScope === turn.id ? "Viewing Turn Trace" : "Filter Turn Trace"}
                       </button>
                     </div>
-                  </div>
-                  <pre className="mt-3 max-h-44 overflow-auto rounded-xl border border-amber-500/20 bg-slate-950/90 p-3 font-mono text-[11px] text-amber-100">
-                    {JSON.stringify(interruptPreview, null, 2)}
-                  </pre>
-                </div>
-              )}
 
-              {hitlDecision && (
-                <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-950/30 px-4 py-2.5 text-xs text-emerald-200">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                  <span>
-                    HITL Gate Resolved: <code>{JSON.stringify(hitlDecision)}</code>
-                  </span>
-                </div>
-              )}
+                    {turn.status === "running" &&
+                      !turn.kpi &&
+                      turn.chartSpecs.length === 0 &&
+                      !turn.narrative && (
+                        <div className="space-y-4">
+                          <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+                            {[0, 1, 2, 3].map((skIdx) => (
+                              <div
+                                key={skIdx}
+                                className="h-24 animate-pulse rounded-2xl border border-slate-800/90 bg-slate-900/60"
+                              />
+                            ))}
+                          </div>
+                          <div className="h-64 animate-pulse rounded-2xl border border-slate-800/90 bg-slate-900/60" />
+                        </div>
+                      )}
 
-              {kpi && (
-                <>
-                  <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-                    <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4 shadow-lg shadow-black/20">
-                      <span className="text-xs font-medium text-slate-400">
-                        Non-GAAP Ending ARR
-                      </span>
-                      <div className="mt-1.5 text-2xl font-bold tracking-tight text-white tabular-nums">
-                        {formatMoney(kpi.ending_arr_bridge)}
-                      </div>
-                      <span className="mt-1 inline-block text-[11px] font-medium text-emerald-400">
-                        {kpi.arr_reconciled ? "✓ Reconciled to MRR×12" : "Mismatch flagged"}
-                      </span>
-                    </div>
-
-                    <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4 shadow-lg shadow-black/20">
-                      <span className="text-xs font-medium text-slate-400">NRR / GRR Pair</span>
-                      <div className="mt-1.5 text-2xl font-bold tracking-tight text-white tabular-nums">
-                        {kpi.nrr_pct.toFixed(1)}%{" "}
-                        <span className="text-base font-normal text-slate-500">/</span>{" "}
-                        {kpi.grr_pct.toFixed(1)}%
-                      </div>
-                      <span className="mt-1 inline-block text-[11px] font-medium text-amber-300">
-                        Spread: {kpi.nrr_grr_spread_pp.toFixed(1)} pp
-                      </span>
-                    </div>
-
-                    <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4 shadow-lg shadow-black/20">
-                      <span className="text-xs font-medium text-slate-400">Gross Margin</span>
-                      <div className="mt-1.5 text-2xl font-bold tracking-tight text-white tabular-nums">
-                        {kpi.gross_margin_pct.toFixed(1)}%
-                      </div>
-                      <span className="mt-1 inline-block text-[11px] text-slate-400 tabular-nums">
-                        CAC Payback: {kpi.cac_payback_months ?? "—"} mo
-                      </span>
-                    </div>
-
-                    <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4 shadow-lg shadow-black/20">
-                      <span className="text-xs font-medium text-slate-400">Rule of 40</span>
-                      <div className="mt-1.5 text-2xl font-bold tracking-tight text-white tabular-nums">
-                        {kpi.rule_of_40.toFixed(1)}%
-                      </div>
-                      <span className="mt-1 inline-block text-[11px] text-slate-400">
-                        ARR YoY + FCF Margin
-                      </span>
-                    </div>
-                  </div>
-
-                  {kpi.base_erosion_alert && kpi.base_erosion_reason && (
-                    <div className="flex items-start gap-3 rounded-2xl border border-amber-500/40 bg-amber-950/30 p-4 text-xs text-amber-200">
-                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-                      <div>
-                        <strong className="block font-semibold text-amber-100">
-                          Automated Financial Sanity Alert
-                        </strong>
-                        <span className="mt-0.5 block leading-relaxed">
-                          {kpi.base_erosion_reason}
+                    {turn.errorState && (
+                      <div className="flex items-center gap-2.5 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-2.5 text-xs text-rose-200">
+                        <XCircle className="h-4 w-4 shrink-0 text-rose-400" />
+                        <span>
+                          <strong>{turn.errorState.title}:</strong> {turn.errorState.detail}
                         </span>
                       </div>
+                    )}
+
+                    {turn.interrupted && turn.interruptPreview && (
+                      <div className="rounded-2xl border border-amber-500/50 bg-amber-950/30 p-5 shadow-lg">
+                        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                          <div>
+                            <h3 className="flex items-center gap-2 text-sm font-semibold text-amber-200">
+                              <AlertTriangle className="h-4 w-4 text-amber-400" />
+                              Human-in-the-Loop Approval Required (<code>interrupt()</code>)
+                            </h3>
+                            <p className="mt-1 text-xs text-amber-100/80">
+                              Inspect the exact AST-validated SQL, dataset references, and SEC
+                              accessions before resuming under <code>durability=&quot;sync&quot;</code>.
+                            </p>
+                          </div>
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              disabled={running}
+                              onClick={() => handleResume(turn.id, true)}
+                              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              Approve & Commit
+                            </button>
+                            <button
+                              type="button"
+                              disabled={running}
+                              onClick={() => handleResume(turn.id, false)}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/50 bg-rose-950/60 px-4 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-900/60"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                        <pre className="mt-3 max-h-44 overflow-auto rounded-xl border border-amber-500/20 bg-slate-950/90 p-3 font-mono text-[11px] text-amber-100">
+                          {JSON.stringify(turn.interruptPreview, null, 2)}
+                        </pre>
+                      </div>
+                    )}
+
+                    {turn.hitlDecision && (
+                      <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-950/30 px-4 py-2.5 text-xs text-emerald-200">
+                        <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                        <span>
+                          HITL Gate Resolved: <code>{JSON.stringify(turn.hitlDecision)}</code>
+                        </span>
+                      </div>
+                    )}
+
+                    {turn.kpi && (
+                      <>
+                        <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+                          <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4 shadow-lg shadow-black/20">
+                            <span className="text-xs font-medium text-slate-400">
+                              Non-GAAP Ending ARR
+                            </span>
+                            <div className="mt-1.5 text-2xl font-bold tracking-tight text-white tabular-nums">
+                              {formatMoney(turn.kpi.ending_arr_bridge)}
+                            </div>
+                            <span className="mt-1 inline-block text-[11px] font-medium text-emerald-400">
+                              {turn.kpi.arr_reconciled
+                                ? "✓ Reconciled to MRR×12"
+                                : "Mismatch flagged"}
+                            </span>
+                          </div>
+
+                          <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4 shadow-lg shadow-black/20">
+                            <span className="text-xs font-medium text-slate-400">
+                              NRR / GRR Pair
+                            </span>
+                            <div className="mt-1.5 text-2xl font-bold tracking-tight text-white tabular-nums">
+                              {turn.kpi.nrr_pct.toFixed(1)}%{" "}
+                              <span className="text-base font-normal text-slate-500">/</span>{" "}
+                              {turn.kpi.grr_pct.toFixed(1)}%
+                            </div>
+                            <span className="mt-1 inline-block text-[11px] font-medium text-amber-300">
+                              Spread: {turn.kpi.nrr_grr_spread_pp.toFixed(1)} pp
+                            </span>
+                          </div>
+
+                          <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4 shadow-lg shadow-black/20">
+                            <span className="text-xs font-medium text-slate-400">Gross Margin</span>
+                            <div className="mt-1.5 text-2xl font-bold tracking-tight text-white tabular-nums">
+                              {turn.kpi.gross_margin_pct.toFixed(1)}%
+                            </div>
+                            <span className="mt-1 inline-block text-[11px] text-slate-400 tabular-nums">
+                              CAC Payback: {turn.kpi.cac_payback_months ?? "—"} mo
+                            </span>
+                          </div>
+
+                          <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4 shadow-lg shadow-black/20">
+                            <span className="text-xs font-medium text-slate-400">Rule of 40</span>
+                            <div className="mt-1.5 text-2xl font-bold tracking-tight text-white tabular-nums">
+                              {turn.kpi.rule_of_40.toFixed(1)}%
+                            </div>
+                            <span className="mt-1 inline-block text-[11px] text-slate-400">
+                              ARR YoY + FCF Margin
+                            </span>
+                          </div>
+                        </div>
+
+                        {turn.kpi.base_erosion_alert && turn.kpi.base_erosion_reason && (
+                          <div className="flex items-start gap-3 rounded-2xl border border-amber-500/40 bg-amber-950/30 p-4 text-xs text-amber-200">
+                            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                            <div>
+                              <strong className="block font-semibold text-amber-100">
+                                Automated Financial Sanity Alert
+                              </strong>
+                              <span className="mt-0.5 block leading-relaxed">
+                                {turn.kpi.base_erosion_reason}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    {turn.chartSpecs.length > 0 && (
+                      <div className="space-y-5">
+                        {turn.chartSpecs.map((spec, chartIdx) => (
+                          <PlotlyChart key={`${chartKey(spec)}-${chartIdx}`} spec={spec} />
+                        ))}
+                      </div>
+                    )}
+
+                    {turn.narrative && (
+                      <div className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-5 shadow-xl shadow-black/25">
+                        <div className="mb-1 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-sky-400">
+                          <Database className="h-3.5 w-3.5" />
+                          Provenance-Verified Executive Briefing
+                        </div>
+                        <BriefingMarkdown markdown={turn.narrative} />
+                      </div>
+                    )}
+
+                    {idx === turns.length - 1 &&
+                      turn.clarificationQuestions &&
+                      turn.clarificationQuestions.length > 0 && (
+                      <div
+                        aria-label="Clarifying Questions"
+                        className="rounded-2xl border border-amber-500/35 bg-amber-950/20 p-4 shadow-xl shadow-black/20"
+                      >
+                        <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-amber-300">
+                          <Sparkles className="h-3.5 w-3.5" />
+                          Select a Quick Clarification Option
+                        </div>
+                        <div className="space-y-3">
+                          {turn.clarificationQuestions.map((cq) => (
+                            <div key={cq.id} className="space-y-1.5">
+                              <p className="text-xs font-medium text-slate-200">{cq.question}</p>
+                              <div className="flex flex-wrap gap-2">
+                                {cq.options.map((opt) => (
+                                  <button
+                                    key={opt.label}
+                                    type="button"
+                                    disabled={running}
+                                    onClick={() =>
+                                      runAnalysis({
+                                        mode: "followup",
+                                        overrideQuery: opt.reply,
+                                        overrideIncludeChart: true,
+                                        overrideRequireHitl: followUpHitl,
+                                      })
+                                    }
+                                    className="rounded-xl border border-amber-500/40 bg-slate-950/85 px-3 py-1.5 text-left text-xs font-medium text-amber-100 transition hover:border-sky-400 hover:bg-sky-950/50 hover:text-white disabled:opacity-50"
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
+
+              {/* Interactive Follow-up Composer */}
+              {turns.length > 0 && !latestTurn?.interrupted && (
+                <section
+                  aria-label="Follow-up Composer"
+                  className="rounded-2xl border border-sky-500/35 bg-slate-900/75 p-4 shadow-xl shadow-black/25"
+                >
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <CornerDownRight className="h-4 w-4 text-sky-400" />
+                      <span className="text-xs font-semibold text-white">
+                        Ask a Follow-up Question
+                      </span>
+                      <span className="rounded-full border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[10px] text-slate-400">
+                        {sessionId} · {turns.length} {turns.length === 1 ? "turn" : "turns"}
+                      </span>
                     </div>
-                  )}
-                </>
-              )}
-
-              {chartSpecs.length > 0 && (
-                <div className="space-y-5">
-                  {chartSpecs.map((spec, idx) => (
-                    <PlotlyChart key={`${chartKey(spec)}-${idx}`} spec={spec} />
-                  ))}
-                </div>
-              )}
-
-              {narrative && (
-                <div className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-5 shadow-xl shadow-black/25">
-                  <div className="mb-1 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-sky-400">
-                    <Database className="h-3.5 w-3.5" />
-                    Provenance-Verified Executive Briefing
+                    <button
+                      type="button"
+                      disabled={running}
+                      onClick={startNewChat}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:border-slate-600 hover:text-white disabled:opacity-50"
+                    >
+                      <MessageSquarePlus className="h-3.5 w-3.5 text-sky-400" />
+                      New Chat
+                    </button>
                   </div>
-                  <BriefingMarkdown markdown={narrative} />
-                </div>
+
+                  <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
+                    {(latestTurn?.telemetry?.selectedBranches?.includes("web_branch") &&
+                    !latestTurn?.telemetry?.selectedBranches?.includes("sql_branch")
+                      ? MARKET_FOLLOWUP_SUGGESTIONS
+                      : SAAS_FOLLOWUP_SUGGESTIONS
+                    ).map((suggestion) => (
+                      <button
+                        key={suggestion}
+                        type="button"
+                        disabled={running}
+                        onClick={() => setFollowUpQuery(suggestion)}
+                        className="rounded-full border border-slate-700/80 bg-slate-950/75 px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-50"
+                      >
+                        {suggestion}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+                    <input
+                      type="text"
+                      value={followUpQuery}
+                      onChange={(e) => setFollowUpQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !running && followUpQuery.trim()) {
+                          runAnalysis({
+                            mode: "followup",
+                            overrideQuery: followUpQuery,
+                            overrideIncludeChart: followUpChart,
+                            overrideRequireHitl: followUpHitl,
+                          });
+                        }
+                      }}
+                      placeholder="Ask a follow-up in this thread (e.g., What about 2026-Q2? Break down churn by segment...)"
+                      className="flex-1 rounded-xl border border-slate-700/80 bg-slate-950/90 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setFollowUpChart((v) => !v)}
+                        className={`rounded-xl border px-2.5 py-2 text-xs font-medium transition ${
+                          followUpChart
+                            ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
+                            : "border-slate-700/80 bg-slate-900 text-slate-400"
+                        }`}
+                      >
+                        Chart
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFollowUpHitl((v) => !v)}
+                        className={`rounded-xl border px-2.5 py-2 text-xs font-medium transition ${
+                          followUpHitl
+                            ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                            : "border-slate-700/80 bg-slate-900 text-slate-400"
+                        }`}
+                      >
+                        HITL
+                      </button>
+                      <button
+                        type="button"
+                        disabled={running || !followUpQuery.trim()}
+                        onClick={() =>
+                          runAnalysis({
+                            mode: "followup",
+                            overrideQuery: followUpQuery,
+                            overrideIncludeChart: followUpChart,
+                            overrideRequireHitl: followUpHitl,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
+                      >
+                        <CornerDownRight className="h-3.5 w-3.5" />
+                        Send Follow-up
+                      </button>
+                    </div>
+                  </div>
+                </section>
               )}
             </main>
           </div>
         )}
       </div>
+
+      <ChatHistoryPanel
+        open={showHistoryDrawer}
+        loading={historyLoading}
+        sessions={savedSessions}
+        activeSessionId={sessionId}
+        onClose={() => setShowHistoryDrawer(false)}
+        onSelectSession={loadSavedSession}
+        onDeleteSession={deleteSavedSession}
+        onNewChat={startNewChat}
+        onRefresh={refreshHistory}
+      />
     </div>
   );
 }

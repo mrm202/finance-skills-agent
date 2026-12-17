@@ -36,6 +36,7 @@ def _make_test_settings(tmp_path: Path, **overrides) -> Settings:
         audit_db_path=tmp_path / "audit.db",
         dataset_db_path=tmp_path / "datasets.db",
         image_cache_db_path=tmp_path / "images.db",
+        chat_history_db_path=tmp_path / "chat_history.db",
         **overrides,
     )
 
@@ -509,3 +510,393 @@ async def test_multi_model_fallback_and_deterministic_degradation_on_503(
     monkeypatch.setattr(httpx, "AsyncClient", Always401AsyncClient)
     with pytest.raises(httpx.HTTPStatusError):
         await model._agenerate([HumanMessage(content="Calculate Q3 SaaS NRR")])
+
+
+def test_chat_history_persists_across_restarts_hitl_and_deletes(tmp_path: Path) -> None:
+    cfg = _make_test_settings(tmp_path)
+
+    app1 = create_app(cfg)
+    with TestClient(app1) as client:
+        with client.stream(
+            "POST",
+            "/api/v1/analyze/stream",
+            json={
+                "tenant_id": "t-hist",
+                "user_id": "u-hist",
+                "session_id": "sess-stream-1",
+                "query": "Calculate Q3 internal SaaS ARR, NRR, and GRR",
+                "include_chart": True,
+                "require_hitl": False,
+            },
+        ) as stream_res:
+            assert stream_res.status_code == 200
+            body_text = "".join(stream_res.iter_text())
+            assert "event: done" in body_text
+
+        hitl_res = client.post(
+            "/api/v1/analyze",
+            json={
+                "tenant_id": "t-hist",
+                "user_id": "u-hist",
+                "session_id": "sess-hitl-1",
+                "query": "Export Q3 SaaS board pack",
+                "include_chart": True,
+                "require_hitl": True,
+            },
+        )
+        assert hitl_res.status_code == 200
+        assert hitl_res.json()["interrupted"] is True
+
+    # Simulate full server restart with a brand-new FastAPI app pointing to the same SQLite DBs.
+    app2 = create_app(cfg)
+    with TestClient(app2) as client:
+        listed = client.get("/api/v1/chats", params={"tenant_id": "t-hist", "user_id": "u-hist"})
+        assert listed.status_code == 200
+        sessions = listed.json()["sessions"]
+        assert len(sessions) == 2
+        by_sid = {s["session_id"]: s for s in sessions}
+        assert by_sid["sess-stream-1"]["last_status"] == "completed"
+        assert by_sid["sess-stream-1"]["has_kpi"] is True
+        assert by_sid["sess-stream-1"]["has_chart"] is True
+        assert by_sid["sess-hitl-1"]["last_status"] == "interrupted"
+
+        detail = client.get("/api/v1/chats/t-hist/u-hist/sess-stream-1")
+        assert detail.status_code == 200
+        run = detail.json()["runs"][0]
+        assert run["kpi_summary"]["nrr_pct"] > 0
+        assert len(run["events"]) > 0
+        assert len(run["trace_logs"]) > 0
+        assert run["final_narrative"]
+
+        # Tenant isolation blocks cross-tenant access.
+        assert client.get("/api/v1/chats/other-tenant/u-hist/sess-stream-1").status_code == 404
+
+        # Resuming HITL transitions saved chat status from interrupted -> completed.
+        resumed = client.post(
+            "/api/v1/analyze/resume",
+            json={
+                "tenant_id": "t-hist",
+                "user_id": "u-hist",
+                "session_id": "sess-hitl-1",
+                "approved": True,
+                "reviewer_note": "Approved",
+            },
+        )
+        assert resumed.status_code == 200
+        hitl_detail = client.get("/api/v1/chats/t-hist/u-hist/sess-hitl-1").json()
+        assert hitl_detail["session"]["last_status"] == "completed"
+        assert hitl_detail["runs"][0]["interrupted"] is False
+        assert hitl_detail["runs"][0]["hitl_decision"]["approved"] is True
+
+        # Deleting a saved chat deletes history without touching WORM audit records.
+        deleted = client.delete("/api/v1/chats/t-hist/u-hist/sess-hitl-1")
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
+        assert client.get("/api/v1/chats/t-hist/u-hist/sess-hitl-1").status_code == 404
+        audit = client.get("/api/v1/audit/t-hist/u-hist/sess-hitl-1").json()
+        assert len(audit["records"]) >= 1
+
+
+def test_followup_questions_preserve_context_reset_stale_branches_and_persist(
+    tmp_path: Path,
+) -> None:
+    from src.orchestrator.router import route_finance_query
+
+    cfg = _make_test_settings(tmp_path)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        # Turn 1: Blended internal + Datadog query
+        t1 = client.post(
+            "/api/v1/analyze",
+            json={
+                "tenant_id": "t-follow",
+                "user_id": "u-follow",
+                "session_id": "followup-1",
+                "query": "Compare our Q3 internal SaaS ARR, NRR, and GRR against Datadog 10-Q/10-K revenue trend",
+                "include_chart": True,
+                "require_hitl": False,
+            },
+        )
+        assert t1.status_code == 200
+        d1 = t1.json()
+        assert "sql_branch" in (d1.get("sql_results") or {})
+        assert "web_branch" in (d1.get("web_findings") or {})
+
+        # Turn 2: Elliptical follow-up ("What about 2026-Q2?") inherits Datadog + blended scope
+        t2 = client.post(
+            "/api/v1/analyze",
+            json={
+                "tenant_id": "t-follow",
+                "user_id": "u-follow",
+                "session_id": "followup-1",
+                "query": "What about 2026-Q2?",
+                "include_chart": False,
+                "require_hitl": False,
+            },
+        )
+        assert t2.status_code == 200
+        d2 = t2.json()
+        assert d2["sql_results"]["sql_branch"]["fiscal_quarter"] == "2026-Q2"
+        assert "web_branch" in (d2.get("web_findings") or {})
+
+        # Turn 3: Pivot to internal-only must NOT leak prior Datadog web_findings
+        t3 = client.post(
+            "/api/v1/analyze",
+            json={
+                "tenant_id": "t-follow",
+                "user_id": "u-follow",
+                "session_id": "followup-1",
+                "query": "Show our Q3 internal SaaS ARR only",
+                "include_chart": False,
+                "require_hitl": False,
+            },
+        )
+        assert t3.status_code == 200
+        d3 = t3.json()
+        assert "sql_branch" in (d3.get("sql_results") or {})
+        assert d3.get("web_findings") == {}
+
+        detail = client.get("/api/v1/chats/t-follow/u-follow/followup-1").json()
+        assert detail["session"]["run_count"] == 3
+        assert [r["query"] for r in detail["runs"]] == [
+            "Compare our Q3 internal SaaS ARR, NRR, and GRR against Datadog 10-Q/10-K revenue trend",
+            "What about 2026-Q2?",
+            "Show our Q3 internal SaaS ARR only",
+        ]
+
+    # Router unit check: standalone external pivot does not leak internal sql_branch
+    standalone_pivot = route_finance_query(
+        "Analyze Apple's revenue",
+        prior_turns=[
+            {
+                "query": "Calculate our Q3 internal SaaS ARR",
+                "fiscal_quarter": "2026-Q3",
+                "external_entities": [],
+                "selected_branches": ["sql_branch", "kpi_branch"],
+            }
+        ],
+    )
+    assert standalone_pivot.selected_branches == ["web_branch"]
+
+
+def test_clarification_before_guessing_and_symbol_continuity(tmp_path: Path) -> None:
+    from src.orchestrator.chat_history import ChatHistoryStore
+    from src.orchestrator.router import route_finance_query
+
+    cfg = _make_test_settings(tmp_path)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        # Turn 1: Ambiguous dual-listed comparison with buy question should ask clarifying questions first
+        t1 = client.post(
+            "/api/v1/analyze",
+            json={
+                "tenant_id": "t-clarify",
+                "user_id": "u-clarify",
+                "session_id": "clarify-1",
+                "query": "Compare HDFC and ICICI and let me know which one should i buy?",
+                "include_chart": True,
+                "require_hitl": False,
+            },
+        )
+        assert t1.status_code == 200
+        d1 = t1.json()
+        assert len(d1.get("clarification_questions") or []) >= 2
+        assert d1.get("web_findings") == {}
+        assert "clarif" in (d1.get("final_narrative") or "").lower()
+
+        # Verify ChatHistoryStore recorded clarification_asked on Turn 1
+        recent_t1 = app.state.chat_history.get_recent_turns_context(
+            tenant_id="t-clarify",
+            user_id="u-clarify",
+            session_id="clarify-1",
+        )
+        assert len(recent_t1) == 1
+        assert recent_t1[0]["clarification_asked"] is True
+
+        # Repeating the unclarified question on Turn 2 must KEEP asking clarifying questions
+        repeat_plan = route_finance_query("which one should i buy?", prior_turns=recent_t1)
+        assert [q["id"] for q in repeat_plan.clarification_questions] == [
+            "listing_scope",
+            "evaluation_lens",
+        ]
+
+        # Answering even after two clarification turns preserves Turn 1 entity context
+        multi_clarify_turns = [
+            *recent_t1,
+            {
+                "query": "which one should i buy?",
+                "fiscal_quarter": "2026-Q3",
+                "external_entities": ["HDFC", "ICICI"],
+                "resolved_symbols": [],
+                "currencies": [],
+                "clarification_asked": True,
+                "selected_branches": ["web_branch"],
+            },
+        ]
+        short_answer_plan = route_finance_query("NSE India", prior_turns=multi_clarify_turns)
+        assert short_answer_plan.clarification_questions == []
+        assert short_answer_plan.selected_branches == ["web_branch"]
+        assert "HDFC" in " ".join(short_answer_plan.external_entities).upper()
+
+        # Turn 2 reply: combines original query cleanly and skips re-clarifying
+        reply = "NSE India (INR — HDFCBANK.NS vs ICICIBANK.NS) with 1Y momentum and 6Q fundamentals"
+        plan_t2 = route_finance_query(reply, prior_turns=recent_t1)
+        assert plan_t2.clarification_questions == []
+        assert plan_t2.selected_branches == ["web_branch"]
+        combined_entities = " ".join(plan_t2.external_entities).upper()
+        assert "HDFC" in combined_entities and "ICICI" in combined_entities
+
+        # Persist Turn 2 resolved symbols & INR currency via enrich_telemetry
+        enriched = ChatHistoryStore.enrich_telemetry(
+            {
+                "traceId": "tr-t2",
+                "selectedBranches": ["web_branch"],
+                "completedBranches": ["web_branch"],
+            },
+            {
+                "fiscal_quarter": "2026-Q3",
+                "external_entities": ["HDFCBANK.NS", "ICICIBANK.NS"],
+                "selected_branches": ["web_branch"],
+                "web_findings": {
+                    "web_branch": {
+                        "resolved_entities": [
+                            {"symbol": "HDFCBANK.NS"},
+                            {"symbol": "ICICIBANK.NS"},
+                        ],
+                        "market_datasets": [
+                            {
+                                "symbols": ["HDFCBANK.NS", "ICICIBANK.NS"],
+                                "currencies": ["INR"],
+                            }
+                        ],
+                    }
+                },
+            },
+        )
+        assert enriched["resolvedSymbols"] == ["HDFCBANK.NS", "ICICIBANK.NS"]
+        assert enriched["currencies"] == ["INR"]
+
+        app.state.chat_history.save_run(
+            trace_id="tr-t2",
+            tenant_id="t-clarify",
+            user_id="u-clarify",
+            session_id="clarify-1",
+            query=reply,
+            include_chart=True,
+            require_hitl=False,
+            status="completed",
+            error_detail=None,
+            llm_mode="offline",
+            elapsed_ms=10.0,
+            interrupted=False,
+            interrupt_payload=None,
+            hitl_decision=None,
+            kpi_summary=None,
+            chart_specs=[],
+            validated_images=None,
+            final_narrative="Compared HDFCBANK.NS and ICICIBANK.NS in INR.",
+            events=[],
+            trace_logs=[],
+            telemetry=enriched,
+        )
+
+        # Turn 3 follow-up: inherits web_branch and keeps .NS + INR continuity without switching to HDB/IBN
+        recent_t2 = app.state.chat_history.get_recent_turns_context(
+            tenant_id="t-clarify",
+            user_id="u-clarify",
+            session_id="clarify-1",
+        )
+        assert recent_t2[-1]["resolved_symbols"] == ["HDFCBANK.NS", "ICICIBANK.NS"]
+        assert recent_t2[-1]["currencies"] == ["INR"]
+
+        plan_t3 = route_finance_query(
+            "Why didn't you compare share prices and momentum?",
+            prior_turns=recent_t2,
+        )
+        assert plan_t3.clarification_questions == []
+        assert plan_t3.selected_branches == ["web_branch"]
+
+    # Explicit / non-ambiguous queries must NOT pause for clarification
+    explicit_plan = route_finance_query("Show Reliance Results and trends")
+    assert explicit_plan.clarification_questions == []
+
+
+def test_ambiguous_queries_clarify_instead_of_falling_back_to_unrelated_data(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from src.orchestrator.router import route_finance_query
+    from src.tools.market_data import search_market_entities
+
+    # 1. Vague / unclassified queries must NOT fall back to internal SaaS sql_branch
+    for vague_q in (
+        "Compare performance",
+        "Which bank is better?",
+        "What should I buy?",
+        "Why didn't you compare share prices?",
+    ):
+        plan = route_finance_query(vague_q)
+        assert len(plan.clarification_questions) >= 1, f"Expected clarification for: {vague_q}"
+        assert "sql_branch" not in plan.selected_branches
+
+    # 2. SEC filing query without any company must NOT silently default to Datadog CIK
+    sec_plan = route_finance_query("Analyze 10-K and 10-Q SEC filings revenue trend")
+    assert sec_plan.cik is None
+    assert len(sec_plan.clarification_questions) == 1
+    assert sec_plan.clarification_questions[0]["id"] == "sec_entity"
+
+    # 3. Lowercase ambiguous entity pair must trigger listing clarification, not SQL fallback
+    lc_plan = route_finance_query("compare hdfc and icici")
+    assert "sql_branch" not in lc_plan.selected_branches
+    assert any(q["id"] == "listing_scope" for q in lc_plan.clarification_questions)
+
+    # 4. API integration: vague query returns clarification & empty sql_results/web_findings
+    cfg = _make_test_settings(tmp_path)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/analyze",
+            json={
+                "tenant_id": "t-nofb",
+                "user_id": "u-nofb",
+                "session_id": "nofb-1",
+                "query": "What should I buy?",
+                "include_chart": True,
+                "require_hitl": False,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert len(body.get("clarification_questions") or []) >= 1
+        assert body.get("sql_results") == {}
+        assert body.get("web_findings") == {}
+
+    # 5. Strict exchange search must NOT drop region/exchange filters to return US homonyms
+    async def _check_strict_exchange() -> None:
+        mock_transport = httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                json={
+                    "quotes": [
+                        {
+                            "symbol": "FOO",
+                            "shortname": "Foo US Corp",
+                            "exchange": "NYQ",
+                            "exchDisp": "NYSE",
+                            "quoteType": "EQUITY",
+                        }
+                    ]
+                },
+            )
+        )
+        out = await search_market_entities(
+            query="Foo",
+            exchange="NSE",
+            transport=mock_transport,
+        )
+        assert out["entities"] == []
+        assert "NSI" in (out.get("notice") or "")
+
+    import asyncio
+
+    asyncio.run(_check_strict_exchange())

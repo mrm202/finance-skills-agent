@@ -203,3 +203,127 @@ def test_compaction_never_orphans_tool_message() -> None:
     compacted = compact_langchain_messages_preserving_skills(msgs, max_unpinned=3)
     non_sys = [m for m in compacted if not isinstance(m, SystemMessage)]
     assert not isinstance(non_sys[0], ToolMessage)
+
+
+def test_null_metric_rows_excluded_from_period_count_and_nse_typo_routing() -> None:
+    plan = route_finance_query("Analyse top 5 NSE Stockes across last 6 quarters and show visualisations")
+    assert plan.selected_branches == ["web_branch"]
+    assert plan.external_entities == []
+    assert plan.include_chart is True
+
+    store = SignedDatasetStore("null-period-secret-key-32-bytes")
+    meta = store.put(
+        [
+            {"symbol": "HDFCBANK.NS", "company": "HDFC Bank", "currency": "INR", "unit": "INR Crores (₹ Cr)", "period": "2025-Q2", "revenue": 85346.5, "net_income": 16257.9},
+            {"symbol": "HDFCBANK.NS", "company": "HDFC Bank", "currency": "INR", "unit": "INR Crores (₹ Cr)", "period": "2025-Q3", "revenue": None, "net_income": None},
+            {"symbol": "RELIANCE.NS", "company": "Reliance", "currency": "INR", "unit": "INR Crores (₹ Cr)", "period": "2025-Q2", "revenue": 243632.0, "net_income": 26994.0},
+            {"symbol": "RELIANCE.NS", "company": "Reliance", "currency": "INR", "unit": "INR Crores (₹ Cr)", "period": "2025-Q3", "revenue": 250000.0, "net_income": 21000.0},
+        ]
+    )
+    agg = aggregate_verified_dataset(
+        store=store,
+        dataset_ref_id=meta["dataset_ref_id"],
+        group_by=["company"],
+        metrics={"revenue": "sum", "net_income": "sum"},
+        common_periods_only=False,
+    )
+    by_co = {r["company"]: r for r in agg["rows"]}
+    assert by_co["HDFC Bank"]["period_count"] == 1
+    assert by_co["Reliance"]["period_count"] == 2
+    assert agg["period_coverage_warning"] is not None
+
+    common = aggregate_verified_dataset(
+        store=store,
+        dataset_ref_id=meta["dataset_ref_id"],
+        group_by=["company"],
+        metrics={"revenue": "sum", "net_income": "sum"},
+        common_periods_only=True,
+    )
+    assert common["common_periods_used"] == ["2025-Q2"]
+
+
+@pytest.mark.asyncio
+async def test_screener_quarterly_parser_and_backfill() -> None:
+    from src.tools.market_data import (
+        _fetch_screener_india_quarterly,
+        parse_screener_quarters_html,
+        parse_screener_statements_html,
+    )
+
+    sample_html = """
+    <html><body>
+      <h1>HDFC Bank Ltd</h1>
+      <section id="quarters">
+        <table>
+          <thead>
+            <tr><th></th><th>Jun 2025</th><th>Sep 2025</th><th>Dec 2025</th><th>Mar 2026</th><th>Jun 2026</th><th>Sep 2026</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Revenue +</td><td>87,372</td><td>86,994</td><td>87,067</td><td>87,182</td><td>90,575</td><td>95,132</td></tr>
+            <tr><td>Operating Profit</td><td>25,000</td><td>26,000</td><td>27,000</td><td>28,000</td><td>29,000</td><td>30,000</td></tr>
+            <tr><td>Depreciation</td><td>1,000</td><td>1,100</td><td>1,200</td><td>1,300</td><td>1,400</td><td>1,500</td></tr>
+            <tr><td>Net Profit +</td><td>17,090</td><td>20,364</td><td>20,691</td><td>21,074</td><td>20,383</td><td>21,537</td></tr>
+          </tbody>
+        </table>
+      </section>
+      <section id="profit-loss">
+        <table>
+          <thead>
+            <tr><th></th><th>Mar 2025</th><th>Mar 2026</th><th>TTM</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Revenue +</td><td>348,615</td><td>359,956</td><td>365,000</td></tr>
+            <tr><td>Operating Profit</td><td>100,000</td><td>105,000</td><td>110,000</td></tr>
+            <tr><td>Net Profit +</td><td>79,219</td><td>83,685</td><td>85,000</td></tr>
+          </tbody>
+        </table>
+      </section>
+      <section id="balance-sheet">
+        <table>
+          <thead>
+            <tr><th></th><th>Mar 2025</th><th>Mar 2026</th><th>Sep 2026</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Borrowing</td><td>588,485</td><td>590,000</td><td>594,144</td></tr>
+          </tbody>
+        </table>
+      </section>
+      <section id="cash-flow">
+        <table>
+          <thead>
+            <tr><th></th><th>Mar 2025</th><th>Mar 2026</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Free Cash Flow</td><td>123,267</td><td>110,144</td></tr>
+          </tbody>
+        </table>
+      </section>
+    </body></html>
+    """
+    rows = parse_screener_quarters_html(sample_html, symbol="HDFCBANK.NS")
+    assert len(rows) == 6
+    assert rows[0]["period"] == "2025-Q2"
+    assert rows[0]["revenue"] == 87372.0
+    assert rows[0]["ebitda"] == 25000.0
+    assert rows[0]["operating_income"] == 24000.0
+    assert rows[-1]["period"] == "2026-Q3"
+    assert rows[-1]["net_income"] == 21537.0
+    assert rows[-1]["total_debt"] == 594144.0
+    assert rows[-1]["currency"] == "INR"
+
+    annual_rows = parse_screener_statements_html(sample_html, symbol="HDFCBANK.NS", period="annual")
+    assert [r["period"] for r in annual_rows] == ["FY2025", "FY2026"]
+    assert annual_rows[1]["revenue"] == 359956.0
+    assert annual_rows[1]["total_debt"] == 590000.0
+    assert annual_rows[1]["free_cash_flow"] == 110144.0
+
+    mock = httpx.MockTransport(
+        lambda req: (
+            httpx.Response(404)
+            if "/consolidated/" in str(req.url)
+            else httpx.Response(200, text=sample_html)
+        )
+    )
+    fetched = await _fetch_screener_india_quarterly("HDFCBANK.NS", transport=mock)
+    assert len(fetched) == 6
+    assert fetched[1]["period"] == "2025-Q3"

@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, NotRequired, TypedDict
 
 
 def merge_by_branch_id(
     existing: dict[str, Any] | None,
     incoming: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Idempotent dictionary reducer preventing InvalidUpdateError and replay duplicates."""
+    """Idempotent dictionary reducer preventing InvalidUpdateError and stale cross-turn leaks."""
+    if incoming and incoming.get("__reset__"):
+        return {k: v for k, v in incoming.items() if k != "__reset__"}
     merged = dict(existing or {})
     for key, val in (incoming or {}).items():
         merged[key] = val
@@ -21,6 +23,8 @@ def append_unique_strings(
     incoming: list[str] | None,
 ) -> list[str]:
     """Order-preserving unique string reducer for accession numbers and proxy paths."""
+    if incoming and "__RESET__" in incoming:
+        return [item for item in incoming if item != "__RESET__"]
     seen = list(existing or [])
     for item in incoming or []:
         if item not in seen:
@@ -34,11 +38,14 @@ class BranchTaskInput(TypedDict):
     fiscal_quarter: str
     fiscal_quarters: list[str]
     external_entities: list[str]
+    prior_turns: NotRequired[list[dict[str, Any]]]
+    clarification_questions: NotRequired[list[dict[str, Any]]]
     cik: str | None
     include_chart: bool
     trace_id: str
     thread_id: str
     user_id: str
+    prior_turns: list[dict[str, Any]]
 
 
 class FinanceState(TypedDict):
@@ -55,6 +62,8 @@ class FinanceState(TypedDict):
     require_hitl: bool
     fiscal_quarters: list[str]
     external_entities: list[str]
+    prior_turns: NotRequired[list[dict[str, Any]]]
+    clarification_questions: NotRequired[list[dict[str, Any]]]
 
     # Concurrent branch outputs merged deterministically by branch_id
     sql_results: Annotated[dict[str, Any], merge_by_branch_id]
