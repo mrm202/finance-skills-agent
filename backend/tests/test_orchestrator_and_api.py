@@ -422,3 +422,90 @@ async def test_web_search_mcp_spotlighting_and_origin_guard() -> None:
         assert ok.status_code == 200
         sc = ok.json()["result"]["structuredContent"]
         assert "<<<UNTRUSTED_EXTERNAL_DATA" in sc["results"][0]["spotlit_content"]
+
+
+@pytest.mark.asyncio
+async def test_multi_model_fallback_and_deterministic_degradation_on_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from langchain_core.messages import AIMessage, HumanMessage
+    from src.orchestrator.chat_models import OpenAICompatibleChatModel
+    from src.orchestrator.llm_gateway import ResilientLLMGateway
+
+    gw = ResilientLLMGateway(
+        failure_threshold=2,
+        recovery_timeout_seconds=30.0,
+        max_retries=1,
+        base_backoff_seconds=0.001,
+    )
+    attempted: list[str] = []
+
+    async def multi_fallback_invoker(model_name: str) -> str:
+        attempted.append(model_name)
+        if model_name in ("gemini-3.5-flash-lite", "gemini-3-flash-preview"):
+            req = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+            resp = httpx.Response(503, request=req)
+            raise httpx.HTTPStatusError("Service Unavailable", request=req, response=resp)
+        return f"ok:{model_name}"
+
+    res = await gw.call_with_resilience(
+        primary_model="gemini-3.5-flash-lite",
+        fallback_model="gemini-3-flash-preview, gemini-3.1-flash-lite",
+        invoker=multi_fallback_invoker,
+    )
+    assert res == "ok:gemini-3.1-flash-lite"
+    assert attempted == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite",
+    ]
+
+    # When every upstream model returns 503, OpenAICompatibleChatModel degrades cleanly to policy_fn.
+    chat_gw = ResilientLLMGateway(
+        failure_threshold=5,
+        recovery_timeout_seconds=30.0,
+        max_retries=0,
+        base_backoff_seconds=0.001,
+    )
+
+    class Always503AsyncClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "Always503AsyncClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(self, url: str, **kwargs: object) -> httpx.Response:
+            req = httpx.Request("POST", url)
+            return httpx.Response(503, request=req)
+
+    monkeypatch.setattr(httpx, "AsyncClient", Always503AsyncClient)
+
+    model = OpenAICompatibleChatModel(
+        api_key="test-key",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        model="gemini-3.1-flash-lite",
+        fallback_model="gemini-3-flash-preview",
+        gateway=chat_gw,
+        branch_role="sql_analyst",
+        fallback_policy_fn=lambda _msgs: AIMessage(content="deterministic-policy-recovery"),
+    )
+    out = await model._agenerate([HumanMessage(content="Calculate Q3 SaaS NRR")])
+    assert out.generations[0].message.content == "deterministic-policy-recovery"
+    assert chat_gw.metrics.deterministic_fallbacks_total == 1
+    assert chat_gw.metrics.last_failover_reason == "http_503_deterministic"
+
+    # Auth errors (401) must still raise instead of silently degrading.
+    class Always401AsyncClient(Always503AsyncClient):
+        async def post(self, url: str, **kwargs: object) -> httpx.Response:
+            req = httpx.Request("POST", url)
+            return httpx.Response(401, request=req)
+
+    monkeypatch.setattr(httpx, "AsyncClient", Always401AsyncClient)
+    with pytest.raises(httpx.HTTPStatusError):
+        await model._agenerate([HumanMessage(content="Calculate Q3 SaaS NRR")])

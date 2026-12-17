@@ -443,6 +443,8 @@ def build_sql_analyst_subgraph(
             model=llm_model,
             fallback_model=llm_fallback_model,
             gateway=gateway or ResilientLLMGateway(),
+            branch_role="sql_analyst",
+            fallback_policy_fn=sql_policy,
         ).bind_tools(tools)
     else:
         model = DeterministicFinanceChatModel(branch_role="sql_analyst", policy_fn=sql_policy).bind_tools(tools)
@@ -500,16 +502,20 @@ def build_sql_analyst_subgraph(
         mrr_data: dict[str, Any] = {}
         gaap_data: dict[str, Any] = {}
 
+        required_mrr_cols = {"starting_arr", "new_arr", "expansion_arr", "contraction_arr", "churned_arr", "ending_mrr"}
+        required_gaap_cols = {"gaap_recognized_revenue", "cogs", "sm_spend", "net_cash_burn", "free_cash_flow"}
+
         for idx, payload in enumerate(sql_payloads):
             sql_lower = str(payload.get("validated_sql") or "").lower()
             cols = set(payload.get("columns") or [])
+            row_count = int(payload.get("row_count", 0) or 0)
             if "mrr_movements" in sql_lower or "starting_arr" in cols:
                 view_type = "mrr"
-                if not mrr_data:
+                if not mrr_data and (row_count == 0 or required_mrr_cols.issubset(cols)):
                     mrr_data = payload
             elif "asc606" in sql_lower or "gaap_recognized_revenue" in cols:
                 view_type = "gaap"
-                if not gaap_data:
+                if not gaap_data and (row_count == 0 or required_gaap_cols.issubset(cols)):
                     gaap_data = payload
             else:
                 view_type = "custom"
@@ -949,6 +955,8 @@ def build_web_researcher_subgraph(
             model=llm_model,
             fallback_model=llm_fallback_model,
             gateway=gateway or ResilientLLMGateway(),
+            branch_role="web_researcher",
+            fallback_policy_fn=web_policy,
         ).bind_tools(tools)
     else:
         model = DeterministicFinanceChatModel(branch_role="web_researcher", policy_fn=web_policy).bind_tools(tools)
@@ -1506,6 +1514,8 @@ def build_synthesizer_subgraph(
             model=llm_model,
             fallback_model=llm_fallback_model,
             gateway=gateway or ResilientLLMGateway(),
+            branch_role="synthesizer",
+            fallback_policy_fn=synth_policy,
         ).bind_tools(tools)
     else:
         model = DeterministicFinanceChatModel(branch_role="synthesizer", policy_fn=synth_policy).bind_tools(tools)

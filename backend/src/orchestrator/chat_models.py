@@ -15,7 +15,8 @@ from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import Field
 
-from src.orchestrator.llm_gateway import ResilientLLMGateway
+from src.orchestrator.llm_gateway import ResilientLLMGateway, is_retryable_gateway_error
+from src.orchestrator.trace_events import emit_trace_log
 
 
 class DeterministicFinanceChatModel(BaseChatModel):
@@ -136,6 +137,8 @@ class OpenAICompatibleChatModel(BaseChatModel):
     temperature: float = 0.0
     timeout_seconds: float = 30.0
     gateway: ResilientLLMGateway = Field(default_factory=ResilientLLMGateway, exclude=True)
+    branch_role: str = "llm_agent"
+    fallback_policy_fn: Callable[[list[BaseMessage]], AIMessage] | None = Field(default=None, exclude=True)
     bound_tools_schema: list[dict[str, Any]] = Field(default_factory=list)
 
     @property
@@ -158,6 +161,8 @@ class OpenAICompatibleChatModel(BaseChatModel):
             temperature=self.temperature,
             timeout_seconds=self.timeout_seconds,
             gateway=self.gateway,
+            branch_role=self.branch_role,
+            fallback_policy_fn=self.fallback_policy_fn,
             bound_tools_schema=schemas,
         )
 
@@ -180,6 +185,31 @@ class OpenAICompatibleChatModel(BaseChatModel):
             payload["stop"] = stop
         return payload
 
+    def _degrade_to_deterministic(self, messages: list[BaseMessage], exc: Exception) -> ChatResult:
+        """Execute deterministic policy fallback when all live LLM models experience transient failures."""
+        assert self.fallback_policy_fn is not None
+        status_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        self.gateway.metrics.deterministic_fallbacks_total += 1
+        self.gateway.metrics.last_failover_reason = (
+            f"http_{status_code}_deterministic" if status_code else f"{type(exc).__name__}_deterministic"
+        )
+        emit_trace_log(
+            "llm_gateway",
+            (
+                f"[{self.branch_role}] Upstream LLM unavailable ({status_code or type(exc).__name__}); "
+                "degraded cleanly to deterministic policy engine."
+            ),
+            level="warn",
+            details={
+                "branch": self.branch_role,
+                "primary_model": self.model,
+                "fallback_model": self.fallback_model,
+                "status_code": status_code,
+                "error_type": type(exc).__name__,
+            },
+        )
+        return ChatResult(generations=[ChatGeneration(message=self.fallback_policy_fn(messages))])
+
     def _generate(
         self,
         messages: list[BaseMessage],
@@ -200,11 +230,16 @@ class OpenAICompatibleChatModel(BaseChatModel):
                 resp.raise_for_status()
                 return _parse_openai_response(resp.json())
 
-        return self.gateway.call_with_resilience_sync(
-            primary_model=self.model,
-            fallback_model=self.fallback_model,
-            invoker=_invoke,
-        )
+        try:
+            return self.gateway.call_with_resilience_sync(
+                primary_model=self.model,
+                fallback_model=self.fallback_model,
+                invoker=_invoke,
+            )
+        except Exception as exc:
+            if self.fallback_policy_fn is not None and is_retryable_gateway_error(exc):
+                return self._degrade_to_deterministic(messages, exc)
+            raise
 
     async def _agenerate(
         self,
@@ -226,11 +261,16 @@ class OpenAICompatibleChatModel(BaseChatModel):
                 resp.raise_for_status()
                 return _parse_openai_response(resp.json())
 
-        return await self.gateway.call_with_resilience(
-            primary_model=self.model,
-            fallback_model=self.fallback_model,
-            invoker=_invoke,
-        )
+        try:
+            return await self.gateway.call_with_resilience(
+                primary_model=self.model,
+                fallback_model=self.fallback_model,
+                invoker=_invoke,
+            )
+        except Exception as exc:
+            if self.fallback_policy_fn is not None and is_retryable_gateway_error(exc):
+                return self._degrade_to_deterministic(messages, exc)
+            raise
 
 
 def make_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:

@@ -39,8 +39,8 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     llm_api_key: str | None = None
     llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
-    llm_model: str = "gemini-3.5-flash-lite"
-    llm_fallback_model: str | None = "gemini-3.1-flash-lite"
+    llm_model: str = "gemini-3.1-flash-lite"
+    llm_fallback_model: str | None = "gemini-3-flash-preview,gemini-3.5-flash-lite"
     sec_live_mode: bool = False
     tavily_api_key: str | None = None
     brave_api_key: str | None = None

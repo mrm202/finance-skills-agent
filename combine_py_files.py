@@ -186,7 +186,7 @@ def get_project_structure(
 
 
 if __name__ == "__main__":
-    directory_path = "C:/Users/MayaMukesh/.gemini/antigravity/scratch/finance-skills-agent"
+    directory_path = r"C:\Users\MayaMukesh\.gemini\antigravity\scratch\finance-skills-agent"
     output_file = "myfiles/combined_python_code.txt"
 
     write_python_files_to_text(directory_path, output_file)

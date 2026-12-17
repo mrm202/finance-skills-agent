@@ -58,6 +58,7 @@ class GatewayMetrics:
     retries_total: int = 0
     failovers_total: int = 0
     fast_fails_total: int = 0
+    deterministic_fallbacks_total: int = 0
     last_failover_reason: str | None = None
 
     def snapshot(self, breaker: CircuitBreaker) -> dict[str, Any]:
@@ -68,8 +69,30 @@ class GatewayMetrics:
             "retries_total": self.retries_total,
             "failovers_total": self.failovers_total,
             "fast_fails_total": self.fast_fails_total,
+            "deterministic_fallbacks_total": self.deterministic_fallbacks_total,
             "last_failover_reason": self.last_failover_reason,
         }
+
+
+def _parse_fallback_models(primary_model: str, fallback_model: str | None) -> list[str]:
+    if not fallback_model:
+        return []
+    seen: set[str] = {primary_model}
+    candidates: list[str] = []
+    for raw in fallback_model.split(","):
+        candidate = raw.strip()
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            candidates.append(candidate)
+    return candidates
+
+
+def is_retryable_gateway_error(exc: Exception) -> bool:
+    if isinstance(exc, (CircuitBreakerOpenError, httpx.TimeoutException, httpx.TransportError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in RETRYABLE_STATUS_CODES
+    return False
 
 
 class ResilientLLMGateway:
@@ -101,17 +124,27 @@ class ResilientLLMGateway:
         invoker: Callable[[str], Awaitable[Any]],
     ) -> Any:
         self.metrics.requests_total += 1
+        fallbacks = _parse_fallback_models(primary_model, fallback_model)
+        last_exc: Exception | None = None
+
         try:
             self.breaker.before_call()
-        except CircuitBreakerOpenError:
+        except CircuitBreakerOpenError as open_exc:
             self.metrics.fast_fails_total += 1
-            if fallback_model and fallback_model != primary_model:
-                self.metrics.failovers_total += 1
-                self.metrics.last_failover_reason = "circuit_open_fast_fail"
-                return await invoker(fallback_model)
-            raise
-        
-        last_exc: Exception | None = None
+            if not fallbacks:
+                raise
+            self.metrics.failovers_total += 1
+            self.metrics.last_failover_reason = "circuit_open_fast_fail"
+            last_exc = open_exc
+            for candidate in fallbacks:
+                try:
+                    return await invoker(candidate)
+                except Exception as exc:
+                    if not is_retryable_gateway_error(exc):
+                        raise
+                    last_exc = exc
+            raise last_exc
+
         for attempt in range(self.max_retries + 1):
             try:
                 result = await invoker(primary_model)
@@ -130,10 +163,16 @@ class ResilientLLMGateway:
                 self.metrics.retries_total += 1
                 await asyncio.sleep(self.base_backoff_seconds * (2**attempt))
 
-        if fallback_model and fallback_model != primary_model:
+        if fallbacks:
             self.metrics.failovers_total += 1
             self.metrics.last_failover_reason = type(last_exc).__name__ if last_exc else "primary_exhausted"
-            return await invoker(fallback_model)
+            for candidate in fallbacks:
+                try:
+                    return await invoker(candidate)
+                except Exception as exc:
+                    if not is_retryable_gateway_error(exc):
+                        raise
+                    last_exc = exc
 
         if last_exc is not None:
             raise last_exc
@@ -148,17 +187,27 @@ class ResilientLLMGateway:
     ) -> Any:
         """Synchronous counterpart to call_with_resilience for deprecated sync chat invocation."""
         self.metrics.requests_total += 1
+        fallbacks = _parse_fallback_models(primary_model, fallback_model)
+        last_exc: Exception | None = None
+
         try:
             self.breaker.before_call()
-        except CircuitBreakerOpenError:
+        except CircuitBreakerOpenError as open_exc:
             self.metrics.fast_fails_total += 1
-            if fallback_model and fallback_model != primary_model:
-                self.metrics.failovers_total += 1
-                self.metrics.last_failover_reason = "circuit_open_fast_fail"
-                return invoker(fallback_model)
-            raise
+            if not fallbacks:
+                raise
+            self.metrics.failovers_total += 1
+            self.metrics.last_failover_reason = "circuit_open_fast_fail"
+            last_exc = open_exc
+            for candidate in fallbacks:
+                try:
+                    return invoker(candidate)
+                except Exception as exc:
+                    if not is_retryable_gateway_error(exc):
+                        raise
+                    last_exc = exc
+            raise last_exc
 
-        last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
                 result = invoker(primary_model)
@@ -177,10 +226,17 @@ class ResilientLLMGateway:
                 self.metrics.retries_total += 1
                 time.sleep(self.base_backoff_seconds * (2**attempt))
 
-        if fallback_model and fallback_model != primary_model:
+        if fallbacks:
             self.metrics.failovers_total += 1
             self.metrics.last_failover_reason = type(last_exc).__name__ if last_exc else "primary_exhausted"
-            return invoker(fallback_model)
+            for candidate in fallbacks:
+                try:
+                    return invoker(candidate)
+                except Exception as exc:
+                    if not is_retryable_gateway_error(exc):
+                        raise
+                    last_exc = exc
+
         if last_exc is not None:
             raise last_exc
         raise RuntimeError("LLM gateway failed without exception details")
